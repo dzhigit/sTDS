@@ -1,0 +1,8 @@
+<html>
+<body>
+<iframe width="100%" height="100%" style="width: 100%; height: 100%;" frameborder="0" scrolling="no" src='{redir_url}'></iframe>
+<noscript>
+<h3>Site relocated <a href="{redir_url}">here</a></h3>
+</noscript>
+</body>
+</html>

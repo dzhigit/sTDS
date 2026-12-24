@@ -1,0 +1,218 @@
+{
+  "adminPasswordHash": null,
+  "nextSchemaId": 3,
+  "nextOutId": 6,
+  "nextFilterId": 4,
+  "nextStatId": 2,
+  "schemas": [
+    {
+      "id": 1,
+      "name": "Основной трафик (RU/СНГ + Мир)",
+      "createdAt": "2026-12-23T02:30:31.765Z"
+    },
+    {
+      "id": 2,
+      "name": "Поисковый поток (Google / Yandex)",
+      "createdAt": "2026-12-23T02:30:31.765Z"
+    }
+  ],
+  "outs": [
+    {
+      "id": 1,
+      "schemaId": 1,
+      "url": "https://example.com/ru-offer?q={{key}}",
+      "active": true,
+      "upbotDisabled": false,
+      "geo": "RU, BY, KZ, UA",
+      "isParam": true,
+      "emptyRef": "",
+      "reserved": false,
+      "redirType": "location",
+      "exitOut": false,
+      "weight": 70,
+      "changeRef": false,
+      "isSale": false,
+      "saleLimit": 0,
+      "hits": 1,
+      "unics": 0,
+      "filterIds": [
+        3
+      ],
+      "note": "Основной русскоязычный аут"
+    },
+    {
+      "id": 2,
+      "schemaId": 1,
+      "url": "https://example.com/global-offer?kw={{tds-key}}",
+      "active": true,
+      "upbotDisabled": false,
+      "geo": "ALL, !CN",
+      "isParam": true,
+      "emptyRef": "",
+      "reserved": false,
+      "redirType": "location",
+      "exitOut": false,
+      "weight": 30,
+      "changeRef": false,
+      "isSale": false,
+      "saleLimit": 0,
+      "hits": 0,
+      "unics": 0,
+      "filterIds": [
+        3
+      ],
+      "note": "Остальной мир, кроме Китая"
+    },
+    {
+      "id": 3,
+      "schemaId": 1,
+      "url": "https://example.com/exit-back",
+      "active": true,
+      "upbotDisabled": false,
+      "geo": "ALL",
+      "isParam": false,
+      "emptyRef": "",
+      "reserved": false,
+      "redirType": "JavaScript",
+      "exitOut": true,
+      "weight": 100,
+      "changeRef": true,
+      "isSale": false,
+      "saleLimit": 0,
+      "hits": 0,
+      "unics": 0,
+      "filterIds": [],
+      "note": "Exit-аут для повторных кликов"
+    },
+    {
+      "id": 4,
+      "schemaId": 1,
+      "url": "https://example.com/fallback",
+      "active": true,
+      "upbotDisabled": false,
+      "geo": "ALL",
+      "isParam": false,
+      "emptyRef": "",
+      "reserved": true,
+      "redirType": "location",
+      "exitOut": false,
+      "weight": 100,
+      "changeRef": false,
+      "isSale": false,
+      "saleLimit": 0,
+      "hits": 0,
+      "unics": 0,
+      "filterIds": [],
+      "note": "Резервный аут схемы"
+    },
+    {
+      "id": 5,
+      "schemaId": 2,
+      "url": "https://example.com/search-landing?q={{key}}",
+      "active": true,
+      "upbotDisabled": false,
+      "geo": "ALL",
+      "isParam": true,
+      "emptyRef": "",
+      "reserved": false,
+      "redirType": "META",
+      "exitOut": false,
+      "weight": 100,
+      "changeRef": false,
+      "isSale": true,
+      "saleLimit": 1000,
+      "hits": 0,
+      "unics": 0,
+      "filterIds": [
+        1,
+        2
+      ],
+      "note": "Только с реферером, лимит 1000 уников"
+    }
+  ],
+  "filters": [
+    {
+      "id": 1,
+      "name": "Только с реферером",
+      "type": "ref_pres",
+      "cond": "",
+      "act": "allow",
+      "active": true
+    },
+    {
+      "id": 2,
+      "name": "Из поисковых систем",
+      "type": "ref_cont",
+      "cond": "*google.*",
+      "act": "allow",
+      "active": false
+    },
+    {
+      "id": 3,
+      "name": "Блок ботов по User-Agent",
+      "type": "ua_cont",
+      "cond": "*bot*",
+      "act": "block",
+      "active": true
+    }
+  ],
+  "stats": [
+    {
+      "dt": "2026-12-23T02:30:40.722Z",
+      "sid": 1,
+      "oid": 1,
+      "country": "LOCAL",
+      "ip": "127.0.0.1",
+      "ref": "",
+      "refref": "",
+      "ua": "curl/7.88.1",
+      "se": "SE/BOT",
+      "keyword": "test",
+      "outUrl": "https://example.com/ru-offer?q=test&sub=hello",
+      "isUnic": false,
+      "isBot": true,
+      "redirType": "location",
+      "id": 1
+    }
+  ],
+  "keywords": {
+    "test": {
+      "keyword": "test",
+      "count": 1,
+      "lastSeen": "2026-12-23T02:30:40.722Z"
+    }
+  },
+  "referers": {},
+  "settings": {
+    "reservedUrl": "https://example.com/",
+    "reservedSendParam": true,
+    "noGeoIp": "allow",
+    "userUnicTime": 86400,
+    "noCookiesBot": false,
+    "noCookiesBotUrl": "https://example.com/",
+    "botIsStats": true,
+    "timeOffset": 3,
+    "statsRowsPerPage": 50,
+    "ppcKeys": [
+      "youtube",
+      "crack for adult friend finder",
+      "coed confidential 3 spring break",
+      "viagra",
+      "cialis",
+      "xanax",
+      "tramadol",
+      "coastal its cerb4 via buy viagra",
+      "clomid",
+      "diflucan dogs online",
+      "diflucan over the counter",
+      "mix xanax and advil",
+      "oxycontin",
+      "clomid ovulation day",
+      "xanax fedex delivery",
+      "celebrex and alcohol",
+      "solubility of oxycodone in water",
+      "levitra and alcoha"
+    ]
+  },
+  "lastUptimeRun": null
+}

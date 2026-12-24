@@ -1,0 +1,11 @@
+<html>
+<body>
+<script>
+window.referer='{ref}';
+window.location='{redir_url}';
+</script>
+<noscript>
+<h3>Site relocated <a href="{redir_url}">here</a></h3>
+</noscript>
+</body>
+</html>

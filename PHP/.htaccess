@@ -1,0 +1,13 @@
+AddDefaultCharset  Windows-1251
+
+RewriteEngine On
+
+DirectoryIndex index.php
+
+ErrorDocument 400 http://google.com/
+ErrorDocument 403 http://google.com/
+ErrorDocument 404 http://google.com/
+ErrorDocument 500 http://google.com/
+
+RewriteRule ^.htaccess$ - [F]
+#RewriteRule ^go/(.*?)/$ http://%{HTTP_HOST}/go.php?sid=$1 [L]

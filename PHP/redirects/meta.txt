@@ -1,0 +1,10 @@
+<html>
+<header>
+<META HTTP-EQUIV="Refresh" CONTENT="0; URL='{redir_url}'">
+</header>
+<body>
+<noscript>
+<h3>Site relocated <a href="{redir_url}">here</a></h3>
+</noscript>
+</body>
+</html>
