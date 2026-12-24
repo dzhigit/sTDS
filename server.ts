@@ -22,6 +22,7 @@ import {
   isValidHttpUrl,
   sanitizeHeaderValue,
   validateOutboundUrlForFetch,
+  TOKEN_TTL_SEC,
   verifyPasswordHash,
   verifyPlainPasswordTimingSafe,
   verifySessionToken,
@@ -95,17 +96,69 @@ function getEnvAdminPassword(): string {
   return (process.env.TDS_ADMIN_PASSWORD || '').trim();
 }
 
+const SESSION_COOKIE_NAME = 'tds_session';
+
 function extractBearer(req: express.Request): string | undefined {
   const auth = req.headers.authorization;
   if (!auth || !auth.toLowerCase().startsWith('bearer ')) return undefined;
   return auth.slice(7).trim();
 }
 
+function extractAuthToken(req: express.Request): { token: string | undefined; viaCookie: boolean } {
+  const bearer = extractBearer(req);
+  if (bearer) return { token: bearer, viaCookie: false };
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  return { token: cookieToken, viaCookie: Boolean(cookieToken) };
+}
+
+function setSessionCookie(res: express.Response, token: string): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Max-Age=${TOKEN_TTL_SEC}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`,
+  );
+}
+
+function clearSessionCookie(res: express.Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`,
+  );
+}
+
+function isSameOriginMutation(req: express.Request): boolean {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.trim()) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const rawFwdHost = req.headers['x-forwarded-host'];
+      const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const host = (req.headers.host || '').toLowerCase();
+      if (originHost !== fwdHost && originHost !== host) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const requestedWith = req.headers['x-requested-with'];
+  return typeof requestedWith === 'string' && requestedWith.trim().length > 0;
+}
+
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
-  const token = extractBearer(req);
+  const { token, viaCookie } = extractAuthToken(req);
   if (!verifySessionToken(token)) {
     res.status(401).json({ error: 'Требуется авторизация' });
     return;
+  }
+  if (viaCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    if (!isSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Запрещённый кросс-доменный запрос' });
+      return;
+    }
   }
   next();
 }
@@ -330,15 +383,21 @@ async function createApp(): Promise<express.Express> {
   );
 
   // ==========================================================
-  // AUTH ROUTES (scrypt + HMAC Bearer tokens held in memory)
+  // AUTH ROUTES (scrypt + HMAC session cookie + Bearer fallback)
   // ==========================================================
   app.get('/api/auth/status', (req, res) => {
     const db = getDb();
     const envPw = getEnvAdminPassword();
     const envManaged = envPw.length > 0;
     const configured = envManaged || Boolean(db.adminPasswordHash);
-    const authenticated = verifySessionToken(extractBearer(req));
+    const { token } = extractAuthToken(req);
+    const authenticated = verifySessionToken(token);
     res.json({ configured, envManaged, authenticated });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    clearSessionCookie(res);
+    res.json({ ok: true });
   });
 
   app.post(
@@ -371,6 +430,7 @@ async function createApp(): Promise<express.Express> {
         saveStoreNow();
       }
       const token = createSessionToken();
+      setSessionCookie(res, token);
       res.json({ token });
     }),
   );
@@ -394,7 +454,9 @@ async function createApp(): Promise<express.Express> {
       res.status(401).json({ error: 'Неверный пароль' });
       return;
     }
-    res.json({ token: createSessionToken() });
+    const token = createSessionToken();
+    setSessionCookie(res, token);
+    res.json({ token });
   });
 
   // Protect all management APIs

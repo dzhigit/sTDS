@@ -3,8 +3,25 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import { isPrivateOrLoopbackIp } from './geoip.ts';
 
-const SESSION_SECRET = process.env.TDS_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let runtimeSessionSecret: string | null = null;
+
+export const TOKEN_TTL_SEC = 7 * 24 * 60 * 60;
+const TOKEN_TTL_MS = TOKEN_TTL_SEC * 1000;
+
+export function setRuntimeSessionSecret(secret: string): void {
+  const trimmed = (secret || '').trim();
+  if (trimmed.length >= 32) {
+    runtimeSessionSecret = trimmed;
+  }
+}
+
+function getEffectiveSessionSecret(): string {
+  const envSecret = (process.env.TDS_SESSION_SECRET || '').trim();
+  if (envSecret.length > 0) return envSecret;
+  if (runtimeSessionSecret) return runtimeSessionSecret;
+  return FALLBACK_SESSION_SECRET;
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -30,6 +47,7 @@ export function verifyPlainPasswordTimingSafe(input: string, expected: string): 
 }
 
 export function createSessionToken(): string {
+  const secret = getEffectiveSessionSecret();
   const payload = Buffer.from(
     JSON.stringify({
       sub: 'admin',
@@ -37,7 +55,7 @@ export function createSessionToken(): string {
       nonce: crypto.randomBytes(12).toString('hex'),
     }),
   ).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
@@ -47,7 +65,8 @@ export function verifySessionToken(token: string | undefined): boolean {
   if (parts.length !== 2) return false;
   const [payload, sig] = parts;
   if (!payload || !sig) return false;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const secret = getEffectiveSessionSecret();
+  const expectedSig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expBuf.length) return false;

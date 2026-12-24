@@ -48,6 +48,7 @@ export default function App() {
   }, [checkAuth]);
 
   function handleLogout() {
+    void apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setSessionToken(null);
     setAuthState((prev) => (prev ? { ...prev, authenticated: false } : prev));
   }

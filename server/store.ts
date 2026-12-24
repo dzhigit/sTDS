@@ -11,7 +11,8 @@ import type {
   TdsStatEntry,
   UptimeRunSummary,
 } from '../src/types/tds.ts';
-import { isPostgresEnabled, pgBulkSeedTraffic, pgLoadFullDb } from './postgres.ts';
+import { isPostgresEnabled, pgBulkSeedTraffic, pgGetOrCreateSessionSecret, pgLoadFullDb } from './postgres.ts';
+import { setRuntimeSessionSecret } from './security.ts';
 
 export interface TdsDatabase {
   adminPasswordHash: string | null;
@@ -306,10 +307,17 @@ export function initStore(rootDir: string): TdsDatabase {
   return cachedDb;
 }
 
+let sessionSecretSynced = false;
+
 export async function syncStoreIfPostgres(): Promise<void> {
   if (!isPostgresEnabled()) return;
   const seed = cachedDb || createInitialDb(defaultRootDir || process.cwd());
   cachedDb = await pgLoadFullDb(seed);
+  if (!sessionSecretSynced && !(process.env.TDS_SESSION_SECRET || '').trim()) {
+    const sharedSecret = await pgGetOrCreateSessionSecret();
+    setRuntimeSessionSecret(sharedSecret);
+    sessionSecretSynced = true;
+  }
 }
 
 export function getDb(): TdsDatabase {

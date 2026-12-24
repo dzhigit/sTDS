@@ -26,6 +26,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'SimpleTDS');
   if (sessionToken) {
     headers.set('Authorization', `Bearer ${sessionToken}`);
   }
@@ -33,9 +34,10 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   const response = await fetch(path, {
     ...options,
     headers,
+    credentials: 'same-origin',
   });
 
-  if (response.status === 401 && sessionToken && path !== '/api/auth/login') {
+  if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/status') {
     sessionToken = null;
     if (onUnauthorizedCallback) onUnauthorizedCallback();
   }
@@ -63,10 +65,11 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 
 export async function downloadAuthenticatedCsv(path: string, filename: string): Promise<void> {
   const headers = new Headers();
+  headers.set('X-Requested-With', 'SimpleTDS');
   if (sessionToken) {
     headers.set('Authorization', `Bearer ${sessionToken}`);
   }
-  const resp = await fetch(path, { headers });
+  const resp = await fetch(path, { headers, credentials: 'same-origin' });
   if (!resp.ok) {
     throw new ApiError('Не удалось выгрузить CSV', resp.status);
   }

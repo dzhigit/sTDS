@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import pg from 'pg';
 import type {
   FilterAction,
@@ -424,6 +425,23 @@ export async function pgClaimAdminPassword(hash: string): Promise<boolean> {
     return (res.rowCount || 0) > 0;
   } catch (err) {
     throw wrapDbError('pgClaimAdminPassword', err);
+  }
+}
+
+export async function pgGetOrCreateSessionSecret(): Promise<string> {
+  try {
+    const candidate = crypto.randomBytes(32).toString('hex');
+    await getPool().query(
+      `INSERT INTO tds_meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
+      ['session_secret', candidate],
+    );
+    const res = await getPool().query<{ value: string }>(
+      `SELECT value FROM tds_meta WHERE key = $1`,
+      ['session_secret'],
+    );
+    return res.rows[0]?.value || candidate;
+  } catch (err) {
+    throw wrapDbError('pgGetOrCreateSessionSecret', err);
   }
 }
 
