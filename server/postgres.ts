@@ -27,8 +27,10 @@ let warnedUnsupportedScheme = false;
 export function getPostgresUrl(): string | null {
   const candidates = [
     process.env.DATABASE_URL_POOLED,
+    process.env.POSTGRES_PRISMA_URL,
     process.env.POSTGRES_URL,
     process.env.DATABASE_URL,
+    process.env.POSTGRES_URL_NON_POOLING,
   ];
   for (const raw of candidates) {
     const trimmed = (raw || '').trim();
@@ -39,8 +41,25 @@ export function getPostgresUrl(): string | null {
     if (!warnedUnsupportedScheme && /^prisma\+postgres:\/\//i.test(trimmed)) {
       warnedUnsupportedScheme = true;
       console.warn(
-        '[SimpleTDS] Skipping prisma+postgres:// URL for pg driver; set DATABASE_URL_POOLED or DATABASE_URL (postgres://...).',
+        '[SimpleTDS] Found prisma+postgres:// URL without a direct postgres:// URL; enable direct TCP connection or set DATABASE_URL_POOLED / DATABASE_URL.',
       );
+    }
+  }
+  return null;
+}
+
+function getDirectPostgresUrl(): string | null {
+  const candidates = [
+    process.env.POSTGRES_URL_NON_POOLING,
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.DATABASE_URL_POOLED,
+    process.env.POSTGRES_PRISMA_URL,
+  ];
+  for (const raw of candidates) {
+    const trimmed = (raw || '').trim();
+    if (trimmed && /^postgres(ql)?:\/\//i.test(trimmed)) {
+      return trimmed;
     }
   }
   return null;
@@ -50,114 +69,118 @@ export function isPostgresEnabled(): boolean {
   return getPostgresUrl() !== null;
 }
 
+function buildClientSslConfig(connectionString: string): { ssl?: { rejectUnauthorized: boolean } } {
+  const isLocal = /@(localhost|127\.0\.0\.1)(:|\/|$)/i.test(connectionString);
+  const hasExplicitSslMode = /[?&]sslmode=/i.test(connectionString);
+  if (isLocal || hasExplicitSslMode) return {};
+  return { ssl: { rejectUnauthorized: true } };
+}
+
 function getPool(): pg.Pool {
   if (pool) return pool;
   const connectionString = getPostgresUrl();
   if (!connectionString) {
     throw new Error('PostgreSQL connection URL is not configured');
   }
-  const isLocal = /@(localhost|127\.0\.0\.1)(:|\/|$)/i.test(connectionString);
-  const hasExplicitSslMode = /[?&]sslmode=/i.test(connectionString);
 
   pool = new Pool({
     connectionString,
     max: process.env.VERCEL ? 3 : 10,
     idleTimeoutMillis: 15000,
-    connectionTimeoutMillis: 10000,
-    ...(isLocal || hasExplicitSslMode ? {} : { ssl: { rejectUnauthorized: true } }),
+    connectionTimeoutMillis: 15000,
+    ...buildClientSslConfig(connectionString),
+  });
+  // Prevent unhandled error crashes when serverless Postgres drops an idle connection during scale-to-zero
+  pool.on('error', (err) => {
+    console.error('[SimpleTDS][DB] Idle pool error:', err instanceof Error ? err.message : String(err));
   });
   return pool;
 }
 
 function wrapDbError(context: string, err: unknown): Error {
-  console.error(`[SimpleTDS][DB] ${context}:`, err instanceof Error ? err.message : String(err));
+  const code = err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[SimpleTDS][DB] ${context}${code ? ` [${code}]` : ''}:`, msg);
   return new Error('Ошибка базы данных. Попробуйте позже.', { cause: err });
 }
 
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS tds_meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
+const SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS tds_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS tds_schemas (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS tds_filters (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    cond TEXT NOT NULL DEFAULT '',
+    act TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE
+  )`,
+  `CREATE TABLE IF NOT EXISTS tds_outs (
+    id SERIAL PRIMARY KEY,
+    schema_id INTEGER NOT NULL REFERENCES tds_schemas(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    upbot_disabled BOOLEAN NOT NULL DEFAULT FALSE,
+    geo TEXT NOT NULL DEFAULT 'ALL',
+    is_param BOOLEAN NOT NULL DEFAULT TRUE,
+    empty_ref TEXT NOT NULL DEFAULT '',
+    reserved BOOLEAN NOT NULL DEFAULT FALSE,
+    redir_type TEXT NOT NULL DEFAULT 'location',
+    exit_out BOOLEAN NOT NULL DEFAULT FALSE,
+    weight INTEGER NOT NULL DEFAULT 100,
+    change_ref BOOLEAN NOT NULL DEFAULT FALSE,
+    is_sale BOOLEAN NOT NULL DEFAULT FALSE,
+    sale_limit INTEGER NOT NULL DEFAULT 0,
+    hits INTEGER NOT NULL DEFAULT 0,
+    unics INTEGER NOT NULL DEFAULT 0,
+    filter_ids INTEGER[] NOT NULL DEFAULT '{}',
+    note TEXT NOT NULL DEFAULT '',
+    last_check_status INTEGER,
+    last_check_latency_ms INTEGER,
+    last_check_at TIMESTAMPTZ,
+    last_check_error TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS tds_stats (
+    id SERIAL PRIMARY KEY,
+    dt TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    sid INTEGER NOT NULL,
+    oid INTEGER NOT NULL,
+    country TEXT NOT NULL DEFAULT 'XX',
+    ip TEXT NOT NULL DEFAULT '',
+    ref TEXT NOT NULL DEFAULT '',
+    refref TEXT NOT NULL DEFAULT '',
+    ua TEXT NOT NULL DEFAULT '',
+    se TEXT NOT NULL DEFAULT '',
+    keyword TEXT NOT NULL DEFAULT '',
+    out_url TEXT NOT NULL DEFAULT '',
+    is_unic BOOLEAN NOT NULL DEFAULT FALSE,
+    is_bot BOOLEAN NOT NULL DEFAULT FALSE,
+    redir_type TEXT NOT NULL DEFAULT 'location'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tds_stats_dt ON tds_stats(dt DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_tds_stats_sid ON tds_stats(sid)`,
+  `CREATE TABLE IF NOT EXISTS tds_keywords (
+    key TEXT PRIMARY KEY,
+    keyword TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS tds_referers (
+    key TEXT PRIMARY KEY,
+    referer TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+];
 
-CREATE TABLE IF NOT EXISTS tds_schemas (
-  id SERIAL PRIMARY KEY,
-  name TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS tds_filters (
-  id SERIAL PRIMARY KEY,
-  name TEXT NOT NULL,
-  type TEXT NOT NULL,
-  cond TEXT NOT NULL DEFAULT '',
-  act TEXT NOT NULL,
-  active BOOLEAN NOT NULL DEFAULT TRUE
-);
-
-CREATE TABLE IF NOT EXISTS tds_outs (
-  id SERIAL PRIMARY KEY,
-  schema_id INTEGER NOT NULL REFERENCES tds_schemas(id) ON DELETE CASCADE,
-  url TEXT NOT NULL,
-  active BOOLEAN NOT NULL DEFAULT TRUE,
-  upbot_disabled BOOLEAN NOT NULL DEFAULT FALSE,
-  geo TEXT NOT NULL DEFAULT 'ALL',
-  is_param BOOLEAN NOT NULL DEFAULT TRUE,
-  empty_ref TEXT NOT NULL DEFAULT '',
-  reserved BOOLEAN NOT NULL DEFAULT FALSE,
-  redir_type TEXT NOT NULL DEFAULT 'location',
-  exit_out BOOLEAN NOT NULL DEFAULT FALSE,
-  weight INTEGER NOT NULL DEFAULT 100,
-  change_ref BOOLEAN NOT NULL DEFAULT FALSE,
-  is_sale BOOLEAN NOT NULL DEFAULT FALSE,
-  sale_limit INTEGER NOT NULL DEFAULT 0,
-  hits INTEGER NOT NULL DEFAULT 0,
-  unics INTEGER NOT NULL DEFAULT 0,
-  filter_ids INTEGER[] NOT NULL DEFAULT '{}',
-  note TEXT NOT NULL DEFAULT '',
-  last_check_status INTEGER,
-  last_check_latency_ms INTEGER,
-  last_check_at TIMESTAMPTZ,
-  last_check_error TEXT
-);
-
-CREATE TABLE IF NOT EXISTS tds_stats (
-  id SERIAL PRIMARY KEY,
-  dt TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  sid INTEGER NOT NULL,
-  oid INTEGER NOT NULL,
-  country TEXT NOT NULL DEFAULT 'XX',
-  ip TEXT NOT NULL DEFAULT '',
-  ref TEXT NOT NULL DEFAULT '',
-  refref TEXT NOT NULL DEFAULT '',
-  ua TEXT NOT NULL DEFAULT '',
-  se TEXT NOT NULL DEFAULT '',
-  keyword TEXT NOT NULL DEFAULT '',
-  out_url TEXT NOT NULL DEFAULT '',
-  is_unic BOOLEAN NOT NULL DEFAULT FALSE,
-  is_bot BOOLEAN NOT NULL DEFAULT FALSE,
-  redir_type TEXT NOT NULL DEFAULT 'location'
-);
-
-CREATE INDEX IF NOT EXISTS idx_tds_stats_dt ON tds_stats(dt DESC);
-CREATE INDEX IF NOT EXISTS idx_tds_stats_sid ON tds_stats(sid);
-
-CREATE TABLE IF NOT EXISTS tds_keywords (
-  key TEXT PRIMARY KEY,
-  keyword TEXT NOT NULL,
-  count INTEGER NOT NULL DEFAULT 1,
-  last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS tds_referers (
-  key TEXT PRIMARY KEY,
-  referer TEXT NOT NULL,
-  count INTEGER NOT NULL DEFAULT 1,
-  last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-`;
-
-async function syncSerialSequence(client: pg.PoolClient, table: string): Promise<void> {
+async function syncSerialSequence(client: pg.ClientBase, table: string): Promise<void> {
   const allowed = new Set(['tds_schemas', 'tds_filters', 'tds_outs', 'tds_stats']);
   if (!allowed.has(table)) return;
   await client.query(
@@ -170,9 +193,33 @@ export async function ensurePostgresSchema(getSeedDb: () => TdsDatabase): Promis
   if (schemaReadyPromise) return schemaReadyPromise;
 
   schemaReadyPromise = (async () => {
-    const client = await getPool().connect();
+    const directUrl = getDirectPostgresUrl();
+    const pooledUrl = getPostgresUrl();
+    const useDedicatedDirect = Boolean(directUrl && directUrl !== pooledUrl);
+
+    let directClient: pg.Client | null = null;
+    let pooledClient: pg.PoolClient | null = null;
+    let client: pg.ClientBase;
+
     try {
-      await client.query(SCHEMA_SQL);
+      if (useDedicatedDirect && directUrl) {
+        directClient = new pg.Client({
+          connectionString: directUrl,
+          connectionTimeoutMillis: 15000,
+          ...buildClientSslConfig(directUrl),
+        });
+        await directClient.connect();
+        client = directClient;
+      } else {
+        pooledClient = await getPool().connect();
+        client = pooledClient;
+      }
+
+      // Execute DDL statements individually for compatibility with PgBouncer / Prisma Postgres poolers
+      for (const stmt of SCHEMA_STATEMENTS) {
+        await client.query(stmt);
+      }
+
       const seededRes = await client.query<{ value: string }>(
         `SELECT value FROM tds_meta WHERE key = $1`,
         ['seeded'],
@@ -246,7 +293,12 @@ export async function ensurePostgresSchema(getSeedDb: () => TdsDatabase): Promis
       schemaReadyPromise = null;
       throw wrapDbError('ensurePostgresSchema', err);
     } finally {
-      client.release();
+      if (directClient) {
+        await directClient.end().catch(() => {});
+      }
+      if (pooledClient) {
+        pooledClient.release();
+      }
     }
   })();
 
@@ -288,28 +340,31 @@ function mapOutRow(r: Record<string, unknown>): TdsOut {
 }
 
 export async function pgLoadFullDb(defaultDb: TdsDatabase): Promise<TdsDatabase> {
+  let client: pg.PoolClient | null = null;
   try {
     await ensurePostgresSchema(() => defaultDb);
-    const p = getPool();
+    client = await getPool().connect();
 
-    const [metaRes, schemasRes, outsRes, filtersRes, statsRes, kwRes, refRes] = await Promise.all([
-      p.query<{ key: string; value: string }>(`SELECT key, value FROM tds_meta`),
-      p.query<{ id: number; name: string; created_at: Date }>(`SELECT id, name, created_at FROM tds_schemas ORDER BY id ASC`),
-      p.query<Record<string, unknown>>(`SELECT * FROM tds_outs ORDER BY id ASC`),
-      p.query<Record<string, unknown>>(`SELECT id, name, type, cond, act, active FROM tds_filters ORDER BY id ASC`),
-      p.query<Record<string, unknown>>(
-        `SELECT * FROM (SELECT * FROM tds_stats ORDER BY id DESC LIMIT $1) sub ORDER BY id ASC`,
-        [MAX_STATS_ROWS],
-      ),
-      p.query<{ key: string; keyword: string; count: number; last_seen: Date }>(
-        `SELECT key, keyword, count, last_seen FROM tds_keywords ORDER BY count DESC LIMIT $1`,
-        [MAX_AGG_KEYS],
-      ),
-      p.query<{ key: string; referer: string; count: number; last_seen: Date }>(
-        `SELECT key, referer, count, last_seen FROM tds_referers ORDER BY count DESC LIMIT $1`,
-        [MAX_AGG_KEYS],
-      ),
-    ]);
+    const metaRes = await client.query<{ key: string; value: string }>(`SELECT key, value FROM tds_meta`);
+    const schemasRes = await client.query<{ id: number; name: string; created_at: Date }>(
+      `SELECT id, name, created_at FROM tds_schemas ORDER BY id ASC`,
+    );
+    const outsRes = await client.query<Record<string, unknown>>(`SELECT * FROM tds_outs ORDER BY id ASC`);
+    const filtersRes = await client.query<Record<string, unknown>>(
+      `SELECT id, name, type, cond, act, active FROM tds_filters ORDER BY id ASC`,
+    );
+    const statsRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM (SELECT * FROM tds_stats ORDER BY id DESC LIMIT $1) sub ORDER BY id ASC`,
+      [MAX_STATS_ROWS],
+    );
+    const kwRes = await client.query<{ key: string; keyword: string; count: number; last_seen: Date }>(
+      `SELECT key, keyword, count, last_seen FROM tds_keywords ORDER BY count DESC LIMIT $1`,
+      [MAX_AGG_KEYS],
+    );
+    const refRes = await client.query<{ key: string; referer: string; count: number; last_seen: Date }>(
+      `SELECT key, referer, count, last_seen FROM tds_referers ORDER BY count DESC LIMIT $1`,
+      [MAX_AGG_KEYS],
+    );
 
     const meta = new Map(metaRes.rows.map((r) => [r.key, r.value]));
     let settings: TdsSettings = { ...defaultDb.settings };
@@ -402,6 +457,8 @@ export async function pgLoadFullDb(defaultDb: TdsDatabase): Promise<TdsDatabase>
     };
   } catch (err) {
     throw wrapDbError('pgLoadFullDb', err);
+  } finally {
+    if (client) client.release();
   }
 }
 
