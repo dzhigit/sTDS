@@ -376,7 +376,8 @@ async function createApp(): Promise<express.Express> {
   // Sync in-memory snapshot from PostgreSQL before API handlers (no-op in JSON file mode)
   app.use(
     '/api',
-    asyncHandler(async (_req, _res, next) => {
+    asyncHandler(async (_req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store');
       await syncStoreIfPostgres();
       next();
     }),

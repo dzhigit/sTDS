@@ -27,9 +27,10 @@ let warnedUnsupportedScheme = false;
 export function getPostgresUrl(): string | null {
   const candidates = [
     process.env.DATABASE_URL_POOLED,
-    process.env.POSTGRES_PRISMA_URL,
-    process.env.POSTGRES_URL,
     process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.DATABASE_URL_UNPOOLED,
     process.env.POSTGRES_URL_NON_POOLING,
   ];
   for (const raw of candidates) {
@@ -41,7 +42,7 @@ export function getPostgresUrl(): string | null {
     if (!warnedUnsupportedScheme && /^prisma\+postgres:\/\//i.test(trimmed)) {
       warnedUnsupportedScheme = true;
       console.warn(
-        '[SimpleTDS] Found prisma+postgres:// URL without a direct postgres:// URL; enable direct TCP connection or set DATABASE_URL_POOLED / DATABASE_URL.',
+        '[SimpleTDS] Ignoring prisma+postgres:// URL; connect a standard PostgreSQL URL (e.g., Neon DATABASE_URL).',
       );
     }
   }
@@ -50,6 +51,7 @@ export function getPostgresUrl(): string | null {
 
 function getDirectPostgresUrl(): string | null {
   const candidates = [
+    process.env.DATABASE_URL_UNPOOLED,
     process.env.POSTGRES_URL_NON_POOLING,
     process.env.DATABASE_URL,
     process.env.POSTGRES_URL,
