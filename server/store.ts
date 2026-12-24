@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   TdsFilter,
@@ -10,6 +11,7 @@ import type {
   TdsStatEntry,
   UptimeRunSummary,
 } from '../src/types/tds.ts';
+import { isPostgresEnabled, pgBulkSeedTraffic, pgLoadFullDb } from './postgres.ts';
 
 export interface TdsDatabase {
   adminPasswordHash: string | null;
@@ -34,6 +36,7 @@ let storeFilePath = '';
 let cachedDb: TdsDatabase | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let ppcKeysFileCount = 0;
+let defaultRootDir = '';
 
 function readPpcKeysFile(rootDir: string): string[] {
   const filePath = path.join(rootDir, 'PHP', 'ppc_keys.txt');
@@ -222,16 +225,55 @@ function createInitialDb(rootDir: string): TdsDatabase {
 }
 
 export function initStore(rootDir: string): TdsDatabase {
-  const dataDir = path.join(rootDir, 'data');
+  defaultRootDir = rootDir;
+  const seedFilePath = path.join(rootDir, 'data', 'tds-store.json');
+  const isVercel = Boolean(process.env.VERCEL);
+  const pgActive = isPostgresEnabled();
+  ppcKeysFileCount = readPpcKeysFile(rootDir).length;
+
+  if (pgActive) {
+    // Load initial seed snapshot in memory synchronously; real data syncs lazily on first request.
+    if (fs.existsSync(seedFilePath)) {
+      try {
+        const raw = fs.readFileSync(seedFilePath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<TdsDatabase>;
+        const fallback = createInitialDb(rootDir);
+        cachedDb = {
+          ...fallback,
+          ...parsed,
+          adminPasswordHash: null,
+          settings: { ...fallback.settings, ...(parsed.settings || {}) },
+          schemas: Array.isArray(parsed.schemas) ? parsed.schemas : fallback.schemas,
+          outs: Array.isArray(parsed.outs) ? parsed.outs : fallback.outs,
+          filters: Array.isArray(parsed.filters) ? parsed.filters : fallback.filters,
+          stats: [],
+          keywords: {},
+          referers: {},
+        };
+        return cachedDb;
+      } catch {
+        // Fall through to clean defaults
+      }
+    }
+    cachedDb = createInitialDb(rootDir);
+    return cachedDb;
+  }
+
+  const dataDir = isVercel ? path.join(os.tmpdir(), 'simpletds-data') : path.join(rootDir, 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
   storeFilePath = path.join(dataDir, 'tds-store.json');
-  ppcKeysFileCount = readPpcKeysFile(rootDir).length;
 
-  if (fs.existsSync(storeFilePath)) {
+  const sourcePath = fs.existsSync(storeFilePath)
+    ? storeFilePath
+    : isVercel && fs.existsSync(seedFilePath)
+      ? seedFilePath
+      : null;
+
+  if (sourcePath) {
     try {
-      const raw = fs.readFileSync(storeFilePath, 'utf8');
+      const raw = fs.readFileSync(sourcePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<TdsDatabase>;
       const fallback = createInitialDb(rootDir);
       cachedDb = {
@@ -248,6 +290,9 @@ export function initStore(rootDir: string): TdsDatabase {
         keywords: parsed.keywords && typeof parsed.keywords === 'object' ? parsed.keywords : {},
         referers: parsed.referers && typeof parsed.referers === 'object' ? parsed.referers : {},
       };
+      if (sourcePath !== storeFilePath) {
+        saveStoreNow();
+      }
       return cachedDb;
     } catch {
       cachedDb = createInitialDb(rootDir);
@@ -261,6 +306,12 @@ export function initStore(rootDir: string): TdsDatabase {
   return cachedDb;
 }
 
+export async function syncStoreIfPostgres(): Promise<void> {
+  if (!isPostgresEnabled()) return;
+  const seed = cachedDb || createInitialDb(defaultRootDir || process.cwd());
+  cachedDb = await pgLoadFullDb(seed);
+}
+
 export function getDb(): TdsDatabase {
   if (!cachedDb) {
     throw new Error('Store not initialized');
@@ -269,6 +320,7 @@ export function getDb(): TdsDatabase {
 }
 
 export function saveStoreNow(): void {
+  if (isPostgresEnabled()) return;
   if (!cachedDb || !storeFilePath) return;
   if (saveTimer) {
     clearTimeout(saveTimer);
@@ -280,6 +332,7 @@ export function saveStoreNow(): void {
 }
 
 export function scheduleSave(): void {
+  if (isPostgresEnabled()) return;
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
@@ -328,7 +381,7 @@ export function recordStatEntry(entry: Omit<TdsStatEntry, 'id'>): TdsStatEntry {
   return item;
 }
 
-export function seedDemoTraffic(): number {
+export async function seedDemoTrafficAsync(): Promise<number> {
   const db = getDb();
   const sampleCountries = ['RU', 'RU', 'RU', 'DE', 'US', 'UA', 'KZ', 'BY', 'GB', 'NL', 'PL'];
   const sampleRefs = [
@@ -359,7 +412,8 @@ export function seedDemoTraffic(): number {
 
   const activeOuts = db.outs.filter((o) => !o.exitOut && !o.reserved);
   const fallbackSchemaId = db.schemas[0]?.id || 1;
-  let generated = 0;
+  const entries: Array<Omit<TdsStatEntry, 'id'>> = [];
+  const outIncrements = new Map<number, { hits: number; unics: number }>();
 
   for (let daysAgo = 13; daysAgo >= 0; daysAgo--) {
     const countForDay = 12 + Math.floor(Math.random() * 18);
@@ -396,9 +450,13 @@ export function seedDemoTraffic(): number {
       if (out && !isBot) {
         out.hits += 1;
         if (isUnic) out.unics += 1;
+        const inc = outIncrements.get(out.id) || { hits: 0, unics: 0 };
+        inc.hits += 1;
+        if (isUnic) inc.unics += 1;
+        outIncrements.set(out.id, inc);
       }
 
-      recordStatEntry({
+      const entry: Omit<TdsStatEntry, 'id'> = {
         dt: d.toISOString(),
         sid,
         oid,
@@ -413,11 +471,18 @@ export function seedDemoTraffic(): number {
         isUnic,
         isBot,
         redirType: out ? out.redirType : 'location',
-      });
-      generated++;
+      };
+      entries.push(entry);
+      if (!isPostgresEnabled()) {
+        recordStatEntry(entry);
+      }
     }
   }
 
-  saveStoreNow();
-  return generated;
+  if (isPostgresEnabled()) {
+    await pgBulkSeedTraffic(entries, outIncrements);
+  } else {
+    saveStoreNow();
+  }
+  return entries.length;
 }

@@ -26,13 +26,41 @@ import {
   verifyPlainPasswordTimingSafe,
   verifySessionToken,
 } from './server/security.ts';
-import { getDb, getPpcKeysFileCount, initStore, saveStoreNow, seedDemoTraffic } from './server/store.ts';
+import {
+  isPostgresEnabled,
+  pgClaimAdminPassword,
+  pgClearKeywords,
+  pgClearReferers,
+  pgClearStats,
+  pgCreateFilter,
+  pgCreateOut,
+  pgCreateSchema,
+  pgDeleteFilter,
+  pgDeleteOut,
+  pgDeleteSchema,
+  pgRecordTrafficHit,
+  pgSaveUptimeResults,
+  pgSetMeta,
+  pgUpdateFilter,
+  pgUpdateOut,
+  pgUpdateSchema,
+} from './server/postgres.ts';
+import { getDb, getPpcKeysFileCount, initStore, saveStoreNow, seedDemoTrafficAsync, syncStoreIfPostgres } from './server/store.ts';
 import { renderRedirectHtml, routeTraffic } from './server/tds-engine.ts';
+
+function asyncHandler(
+  fn: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<void>,
+): express.RequestHandler {
+  return (req, res, next) => {
+    void Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ROOT_DIR = __dirname;
+const ROOT_DIR = fs.existsSync(path.join(__dirname, 'PHP')) ? __dirname : process.cwd();
 const PORT = Number(process.env.PORT) || 3000;
+const IS_VERCEL = Boolean(process.env.VERCEL);
 
 const VALID_REDIR_TYPES: RedirectType[] = ['location', 'JavaScript', 'IFRAME', 'META', 'curl'];
 const VALID_FILTER_TYPES: FilterType[] = ['ref_pres', 'ref_pres_no', 'ip_range', 'ref_cont', 'request', 'ua_cont'];
@@ -95,6 +123,8 @@ function extractQueryRecord(query: express.Request['query']): Record<string, str
 }
 
 async function handleLiveRedirect(req: express.Request, res: express.Response, schemaId: number): Promise<void> {
+  await syncStoreIfPostgres();
+
   const cookies = parseCookies(req.headers.cookie);
   const visitedKey = `visited${schemaId}`;
   const schemaKey = `schema${schemaId}`;
@@ -124,6 +154,14 @@ async function handleLiveRedirect(req: express.Request, res: express.Response, s
     hasGoggleCookie,
     dryRun: false,
   });
+
+  if (isPostgresEnabled() && (decision.result.selectedOutId || decision.pendingStat)) {
+    await pgRecordTrafficHit({
+      selectedOutId: decision.result.selectedOutId,
+      incrementUnic: decision.incrementUnic,
+      statEntry: decision.pendingStat,
+    });
+  }
 
   const cookieFlags = `; Max-Age=${decision.cookieMaxAgeSec}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`;
   const setCookies: string[] = [
@@ -250,25 +288,46 @@ async function createApp(): Promise<express.Express> {
   // ==========================================================
   // PUBLIC TRAFFIC ROUTING ENDPOINTS (revived go.php / got.php / route.php)
   // ==========================================================
-  app.get('/go', (req, res) => {
-    const sid = Number(req.query.sid) || 0;
-    void handleLiveRedirect(req, res, sid);
-  });
+  app.get(
+    '/go',
+    asyncHandler(async (req, res) => {
+      const sid = Number(req.query.sid) || 0;
+      await handleLiveRedirect(req, res, sid);
+    }),
+  );
 
-  app.get('/got', (req, res) => {
-    const sid = Number(req.query.sid) || 0;
-    void handleLiveRedirect(req, res, sid);
-  });
+  app.get(
+    '/got',
+    asyncHandler(async (req, res) => {
+      const sid = Number(req.query.sid) || 0;
+      await handleLiveRedirect(req, res, sid);
+    }),
+  );
 
-  app.get('/to/:sid', (req, res) => {
-    const sid = Number(String(req.params.sid).replace(/[^\d]/g, '')) || 0;
-    void handleLiveRedirect(req, res, sid);
-  });
+  app.get(
+    '/to/:sid',
+    asyncHandler(async (req, res) => {
+      const sid = Number(String(req.params.sid).replace(/[^\d]/g, '')) || 0;
+      await handleLiveRedirect(req, res, sid);
+    }),
+  );
 
-  app.get('/to/:sid/*', (req, res) => {
-    const sid = Number(String(req.params.sid).replace(/[^\d]/g, '')) || 0;
-    void handleLiveRedirect(req, res, sid);
-  });
+  app.get(
+    '/to/:sid/*',
+    asyncHandler(async (req, res) => {
+      const sid = Number(String(req.params.sid).replace(/[^\d]/g, '')) || 0;
+      await handleLiveRedirect(req, res, sid);
+    }),
+  );
+
+  // Sync in-memory snapshot from PostgreSQL before API handlers (no-op in JSON file mode)
+  app.use(
+    '/api',
+    asyncHandler(async (_req, _res, next) => {
+      await syncStoreIfPostgres();
+      next();
+    }),
+  );
 
   // ==========================================================
   // AUTH ROUTES (scrypt + HMAC Bearer tokens held in memory)
@@ -282,26 +341,39 @@ async function createApp(): Promise<express.Express> {
     res.json({ configured, envManaged, authenticated });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
-    const db = getDb();
-    if (getEnvAdminPassword().length > 0) {
-      res.status(409).json({ error: 'Пароль задан через переменную окружения TDS_ADMIN_PASSWORD' });
-      return;
-    }
-    if (db.adminPasswordHash) {
-      res.status(409).json({ error: 'Пароль администратора уже установлен' });
-      return;
-    }
-    const password = String(req.body?.password || '');
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Минимум 6 символов' });
-      return;
-    }
-    db.adminPasswordHash = hashPassword(password);
-    saveStoreNow();
-    const token = createSessionToken();
-    res.json({ token });
-  });
+  app.post(
+    '/api/auth/setup',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      if (getEnvAdminPassword().length > 0) {
+        res.status(409).json({ error: 'Пароль задан через переменную окружения TDS_ADMIN_PASSWORD' });
+        return;
+      }
+      if (db.adminPasswordHash) {
+        res.status(409).json({ error: 'Пароль администратора уже установлен' });
+        return;
+      }
+      const password = String(req.body?.password || '');
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Минимум 6 символов' });
+        return;
+      }
+      const hash = hashPassword(password);
+      if (isPostgresEnabled()) {
+        const claimed = await pgClaimAdminPassword(hash);
+        if (!claimed) {
+          res.status(409).json({ error: 'Пароль администратора уже установлен' });
+          return;
+        }
+        db.adminPasswordHash = hash;
+      } else {
+        db.adminPasswordHash = hash;
+        saveStoreNow();
+      }
+      const token = createSessionToken();
+      res.json({ token });
+    }),
+  );
 
   app.post('/api/auth/login', (req, res) => {
     const db = getDb();
@@ -329,26 +401,34 @@ async function createApp(): Promise<express.Express> {
   app.use('/api', requireAuth);
 
   // Password change
-  app.post('/api/auth/change-password', (req, res) => {
-    if (getEnvAdminPassword().length > 0) {
-      res.status(409).json({ error: 'Пароль управляется через TDS_ADMIN_PASSWORD в Secrets' });
-      return;
-    }
-    const db = getDb();
-    const currentPassword = String(req.body?.currentPassword || '');
-    const newPassword = String(req.body?.newPassword || '');
-    if (!db.adminPasswordHash || !verifyPasswordHash(currentPassword, db.adminPasswordHash)) {
-      res.status(401).json({ error: 'Текущий пароль неверен' });
-      return;
-    }
-    if (newPassword.length < 6) {
-      res.status(400).json({ error: 'Новый пароль должен быть не короче 6 символов' });
-      return;
-    }
-    db.adminPasswordHash = hashPassword(newPassword);
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/auth/change-password',
+    asyncHandler(async (req, res) => {
+      if (getEnvAdminPassword().length > 0) {
+        res.status(409).json({ error: 'Пароль управляется через TDS_ADMIN_PASSWORD в Secrets' });
+        return;
+      }
+      const db = getDb();
+      const currentPassword = String(req.body?.currentPassword || '');
+      const newPassword = String(req.body?.newPassword || '');
+      if (!db.adminPasswordHash || !verifyPasswordHash(currentPassword, db.adminPasswordHash)) {
+        res.status(401).json({ error: 'Текущий пароль неверен' });
+        return;
+      }
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: 'Новый пароль должен быть не короче 6 символов' });
+        return;
+      }
+      const hash = hashPassword(newPassword);
+      db.adminPasswordHash = hash;
+      if (isPostgresEnabled()) {
+        await pgSetMeta('admin_password_hash', hash);
+      } else {
+        saveStoreNow();
+      }
+      res.json({ ok: true });
+    }),
+  );
 
   // Overview dashboard
   app.get('/api/overview', (_req, res) => {
@@ -462,142 +542,224 @@ async function createApp(): Promise<express.Express> {
     res.json({ schemas: db.schemas, outs: db.outs });
   });
 
-  app.post('/api/schemas', (req, res) => {
-    const db = getDb();
-    const name = String(req.body?.name || '').trim().slice(0, 120);
-    if (!name) {
-      res.status(400).json({ error: 'Укажите название схемы' });
-      return;
-    }
-    const schema = { id: db.nextSchemaId++, name, createdAt: new Date().toISOString() };
-    db.schemas.push(schema);
-    saveStoreNow();
-    res.status(201).json(schema);
-  });
+  app.post(
+    '/api/schemas',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      if (!name) {
+        res.status(400).json({ error: 'Укажите название схемы' });
+        return;
+      }
+      if (isPostgresEnabled()) {
+        const schema = await pgCreateSchema(name);
+        db.schemas.push(schema);
+        res.status(201).json(schema);
+        return;
+      }
+      const schema = { id: db.nextSchemaId++, name, createdAt: new Date().toISOString() };
+      db.schemas.push(schema);
+      saveStoreNow();
+      res.status(201).json(schema);
+    }),
+  );
 
-  app.put('/api/schemas/:id', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const schema = db.schemas.find((s) => s.id === id);
-    if (!schema) {
-      res.status(404).json({ error: 'Схема не найдена' });
-      return;
-    }
-    const name = String(req.body?.name || '').trim().slice(0, 120);
-    if (!name) {
-      res.status(400).json({ error: 'Укажите название схемы' });
-      return;
-    }
-    schema.name = name;
-    saveStoreNow();
-    res.json(schema);
-  });
+  app.put(
+    '/api/schemas/:id',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      const schema = db.schemas.find((s) => s.id === id);
+      if (!schema) {
+        res.status(404).json({ error: 'Схема не найдена' });
+        return;
+      }
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      if (!name) {
+        res.status(400).json({ error: 'Укажите название схемы' });
+        return;
+      }
+      if (isPostgresEnabled()) {
+        const updated = await pgUpdateSchema(id, name);
+        if (!updated) {
+          res.status(404).json({ error: 'Схема не найдена' });
+          return;
+        }
+        schema.name = updated.name;
+        res.json(updated);
+        return;
+      }
+      schema.name = name;
+      saveStoreNow();
+      res.json(schema);
+    }),
+  );
 
-  app.delete('/api/schemas/:id', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const idx = db.schemas.findIndex((s) => s.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Схема не найдена' });
-      return;
-    }
-    db.schemas.splice(idx, 1);
-    db.outs = db.outs.filter((o) => o.schemaId !== id);
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/schemas/:id',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      if (isPostgresEnabled()) {
+        const deleted = await pgDeleteSchema(id);
+        if (!deleted) {
+          res.status(404).json({ error: 'Схема не найдена' });
+          return;
+        }
+        db.schemas = db.schemas.filter((s) => s.id !== id);
+        db.outs = db.outs.filter((o) => o.schemaId !== id);
+        res.json({ ok: true });
+        return;
+      }
+      const idx = db.schemas.findIndex((s) => s.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Схема не найдена' });
+        return;
+      }
+      db.schemas.splice(idx, 1);
+      db.outs = db.outs.filter((o) => o.schemaId !== id);
+      saveStoreNow();
+      res.json({ ok: true });
+    }),
+  );
 
   // OUTS
-  app.post('/api/outs', (req, res) => {
-    const db = getDb();
-    const schemaId = Number(req.body?.schemaId);
-    if (!db.schemas.some((s) => s.id === schemaId)) {
-      res.status(400).json({ error: 'Выбранная схема не найдена' });
-      return;
-    }
-    const parsed = validateOutPayload(req.body || {});
-    if (!parsed.ok) {
-      res.status(400).json({ error: parsed.error });
-      return;
-    }
-    const validFilterIds = new Set(db.filters.map((f) => f.id));
-    const newOut: TdsOut = {
-      id: db.nextOutId++,
-      schemaId,
-      url: parsed.data.url!,
-      active: parsed.data.active!,
-      upbotDisabled: false,
-      geo: parsed.data.geo!,
-      isParam: parsed.data.isParam!,
-      emptyRef: parsed.data.emptyRef!,
-      reserved: parsed.data.reserved!,
-      redirType: parsed.data.redirType!,
-      exitOut: parsed.data.exitOut!,
-      weight: parsed.data.weight!,
-      changeRef: parsed.data.changeRef!,
-      isSale: parsed.data.isSale!,
-      saleLimit: parsed.data.saleLimit!,
-      hits: parsed.data.hits!,
-      unics: parsed.data.unics!,
-      filterIds: (parsed.data.filterIds || []).filter((fid) => validFilterIds.has(fid)),
-      note: parsed.data.note || '',
-    };
-    db.outs.push(newOut);
-    saveStoreNow();
-    res.status(201).json(newOut);
-  });
+  app.post(
+    '/api/outs',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const schemaId = Number(req.body?.schemaId);
+      if (!db.schemas.some((s) => s.id === schemaId)) {
+        res.status(400).json({ error: 'Выбранная схема не найдена' });
+        return;
+      }
+      const parsed = validateOutPayload(req.body || {});
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      const validFilterIds = new Set(db.filters.map((f) => f.id));
+      const payload: Omit<TdsOut, 'id'> = {
+        schemaId,
+        url: parsed.data.url!,
+        active: parsed.data.active!,
+        upbotDisabled: false,
+        geo: parsed.data.geo!,
+        isParam: parsed.data.isParam!,
+        emptyRef: parsed.data.emptyRef!,
+        reserved: parsed.data.reserved!,
+        redirType: parsed.data.redirType!,
+        exitOut: parsed.data.exitOut!,
+        weight: parsed.data.weight!,
+        changeRef: parsed.data.changeRef!,
+        isSale: parsed.data.isSale!,
+        saleLimit: parsed.data.saleLimit!,
+        hits: parsed.data.hits!,
+        unics: parsed.data.unics!,
+        filterIds: (parsed.data.filterIds || []).filter((fid) => validFilterIds.has(fid)),
+        note: parsed.data.note || '',
+      };
+      if (isPostgresEnabled()) {
+        const created = await pgCreateOut(payload);
+        db.outs.push(created);
+        res.status(201).json(created);
+        return;
+      }
+      const newOut: TdsOut = { id: db.nextOutId++, ...payload };
+      db.outs.push(newOut);
+      saveStoreNow();
+      res.status(201).json(newOut);
+    }),
+  );
 
-  app.put('/api/outs/:id', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const out = db.outs.find((o) => o.id === id);
-    if (!out) {
-      res.status(404).json({ error: 'Аут не найден' });
-      return;
-    }
-    const parsed = validateOutPayload(req.body || {}, out);
-    if (!parsed.ok) {
-      res.status(400).json({ error: parsed.error });
-      return;
-    }
-    const validFilterIds = new Set(db.filters.map((f) => f.id));
-    Object.assign(out, parsed.data, {
-      filterIds: (parsed.data.filterIds || out.filterIds).filter((fid) => validFilterIds.has(fid)),
-    });
-    saveStoreNow();
-    res.json(out);
-  });
+  app.put(
+    '/api/outs/:id',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      const out = db.outs.find((o) => o.id === id);
+      if (!out) {
+        res.status(404).json({ error: 'Аут не найден' });
+        return;
+      }
+      const parsed = validateOutPayload(req.body || {}, out);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      const validFilterIds = new Set(db.filters.map((f) => f.id));
+      Object.assign(out, parsed.data, {
+        filterIds: (parsed.data.filterIds || out.filterIds).filter((fid) => validFilterIds.has(fid)),
+      });
+      if (isPostgresEnabled()) {
+        const updated = await pgUpdateOut(out);
+        if (!updated) {
+          res.status(404).json({ error: 'Аут не найден' });
+          return;
+        }
+        res.json(updated);
+        return;
+      }
+      saveStoreNow();
+      res.json(out);
+    }),
+  );
 
-  app.post('/api/outs/:id/move', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const targetSchemaId = Number(req.body?.targetSchemaId);
-    const out = db.outs.find((o) => o.id === id);
-    if (!out) {
-      res.status(404).json({ error: 'Аут не найден' });
-      return;
-    }
-    if (!db.schemas.some((s) => s.id === targetSchemaId)) {
-      res.status(400).json({ error: 'Целевая схема не найдена' });
-      return;
-    }
-    out.schemaId = targetSchemaId;
-    saveStoreNow();
-    res.json(out);
-  });
+  app.post(
+    '/api/outs/:id/move',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      const targetSchemaId = Number(req.body?.targetSchemaId);
+      const out = db.outs.find((o) => o.id === id);
+      if (!out) {
+        res.status(404).json({ error: 'Аут не найден' });
+        return;
+      }
+      if (!db.schemas.some((s) => s.id === targetSchemaId)) {
+        res.status(400).json({ error: 'Целевая схема не найдена' });
+        return;
+      }
+      out.schemaId = targetSchemaId;
+      if (isPostgresEnabled()) {
+        const updated = await pgUpdateOut(out);
+        if (!updated) {
+          res.status(404).json({ error: 'Аут не найден' });
+          return;
+        }
+        res.json(updated);
+        return;
+      }
+      saveStoreNow();
+      res.json(out);
+    }),
+  );
 
-  app.delete('/api/outs/:id', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const idx = db.outs.findIndex((o) => o.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Аут не найден' });
-      return;
-    }
-    db.outs.splice(idx, 1);
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/outs/:id',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      if (isPostgresEnabled()) {
+        const deleted = await pgDeleteOut(id);
+        if (!deleted) {
+          res.status(404).json({ error: 'Аут не найден' });
+          return;
+        }
+        db.outs = db.outs.filter((o) => o.id !== id);
+        res.json({ ok: true });
+        return;
+      }
+      const idx = db.outs.findIndex((o) => o.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Аут не найден' });
+        return;
+      }
+      db.outs.splice(idx, 1);
+      saveStoreNow();
+      res.json({ ok: true });
+    }),
+  );
 
   // FILTERS
   app.get('/api/filters', (_req, res) => {
@@ -609,83 +771,120 @@ async function createApp(): Promise<express.Express> {
     res.json({ filters });
   });
 
-  app.post('/api/filters', (req, res) => {
-    const db = getDb();
-    const type = String(req.body?.type || '') as FilterType;
-    const act = String(req.body?.act || '') as FilterAction;
-    if (!VALID_FILTER_TYPES.includes(type)) {
-      res.status(400).json({ error: 'Недопустимый тип фильтра' });
-      return;
-    }
-    if (!VALID_FILTER_ACTIONS.includes(act)) {
-      res.status(400).json({ error: 'Недопустимое действие фильтра' });
-      return;
-    }
-    const name = String(req.body?.name || '').trim().slice(0, 120) || `${type} (${act})`;
-    const cond = String(req.body?.cond || '').trim().slice(0, 256);
-    if (type !== 'ref_pres' && type !== 'ref_pres_no' && !cond) {
-      res.status(400).json({ error: 'Укажите условие для выбранного типа фильтра' });
-      return;
-    }
-    const item: TdsFilter = {
-      id: db.nextFilterId++,
-      name,
-      type,
-      cond,
-      act,
-      active: req.body?.active !== undefined ? Boolean(req.body.active) : true,
-    };
-    db.filters.push(item);
-    saveStoreNow();
-    res.status(201).json(item);
-  });
-
-  app.put('/api/filters/:id', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const filter = db.filters.find((f) => f.id === id);
-    if (!filter) {
-      res.status(404).json({ error: 'Фильтр не найден' });
-      return;
-    }
-    if (req.body?.type !== undefined) {
-      const t = String(req.body.type) as FilterType;
-      if (!VALID_FILTER_TYPES.includes(t)) {
+  app.post(
+    '/api/filters',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const type = String(req.body?.type || '') as FilterType;
+      const act = String(req.body?.act || '') as FilterAction;
+      if (!VALID_FILTER_TYPES.includes(type)) {
         res.status(400).json({ error: 'Недопустимый тип фильтра' });
         return;
       }
-      filter.type = t;
-    }
-    if (req.body?.act !== undefined) {
-      const a = String(req.body.act) as FilterAction;
-      if (!VALID_FILTER_ACTIONS.includes(a)) {
-        res.status(400).json({ error: 'Недопустимое действие' });
+      if (!VALID_FILTER_ACTIONS.includes(act)) {
+        res.status(400).json({ error: 'Недопустимое действие фильтра' });
         return;
       }
-      filter.act = a;
-    }
-    if (req.body?.name !== undefined) filter.name = String(req.body.name).trim().slice(0, 120) || filter.name;
-    if (req.body?.cond !== undefined) filter.cond = String(req.body.cond).trim().slice(0, 256);
-    if (req.body?.active !== undefined) filter.active = Boolean(req.body.active);
-    saveStoreNow();
-    res.json(filter);
-  });
+      const name = String(req.body?.name || '').trim().slice(0, 120) || `${type} (${act})`;
+      const cond = String(req.body?.cond || '').trim().slice(0, 256);
+      if (type !== 'ref_pres' && type !== 'ref_pres_no' && !cond) {
+        res.status(400).json({ error: 'Укажите условие для выбранного типа фильтра' });
+        return;
+      }
+      const payload: Omit<TdsFilter, 'id'> = {
+        name,
+        type,
+        cond,
+        act,
+        active: req.body?.active !== undefined ? Boolean(req.body.active) : true,
+      };
+      if (isPostgresEnabled()) {
+        const created = await pgCreateFilter(payload);
+        db.filters.push(created);
+        res.status(201).json(created);
+        return;
+      }
+      const item: TdsFilter = { id: db.nextFilterId++, ...payload };
+      db.filters.push(item);
+      saveStoreNow();
+      res.status(201).json(item);
+    }),
+  );
 
-  app.delete('/api/filters/:id', (req, res) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const idx = db.filters.findIndex((f) => f.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Фильтр не найден' });
-      return;
-    }
-    db.filters.splice(idx, 1);
-    for (const out of db.outs) {
-      out.filterIds = out.filterIds.filter((fid) => fid !== id);
-    }
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.put(
+    '/api/filters/:id',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      const filter = db.filters.find((f) => f.id === id);
+      if (!filter) {
+        res.status(404).json({ error: 'Фильтр не найден' });
+        return;
+      }
+      if (req.body?.type !== undefined) {
+        const t = String(req.body.type) as FilterType;
+        if (!VALID_FILTER_TYPES.includes(t)) {
+          res.status(400).json({ error: 'Недопустимый тип фильтра' });
+          return;
+        }
+        filter.type = t;
+      }
+      if (req.body?.act !== undefined) {
+        const a = String(req.body.act) as FilterAction;
+        if (!VALID_FILTER_ACTIONS.includes(a)) {
+          res.status(400).json({ error: 'Недопустимое действие' });
+          return;
+        }
+        filter.act = a;
+      }
+      if (req.body?.name !== undefined) filter.name = String(req.body.name).trim().slice(0, 120) || filter.name;
+      if (req.body?.cond !== undefined) filter.cond = String(req.body.cond).trim().slice(0, 256);
+      if (req.body?.active !== undefined) filter.active = Boolean(req.body.active);
+      if (isPostgresEnabled()) {
+        const updated = await pgUpdateFilter(filter);
+        if (!updated) {
+          res.status(404).json({ error: 'Фильтр не найден' });
+          return;
+        }
+        res.json(updated);
+        return;
+      }
+      saveStoreNow();
+      res.json(filter);
+    }),
+  );
+
+  app.delete(
+    '/api/filters/:id',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const id = Number(req.params.id);
+      if (isPostgresEnabled()) {
+        const deleted = await pgDeleteFilter(id);
+        if (!deleted) {
+          res.status(404).json({ error: 'Фильтр не найден' });
+          return;
+        }
+        db.filters = db.filters.filter((f) => f.id !== id);
+        for (const out of db.outs) {
+          out.filterIds = out.filterIds.filter((fid) => fid !== id);
+        }
+        res.json({ ok: true });
+        return;
+      }
+      const idx = db.filters.findIndex((f) => f.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Фильтр не найден' });
+        return;
+      }
+      db.filters.splice(idx, 1);
+      for (const out of db.outs) {
+        out.filterIds = out.filterIds.filter((fid) => fid !== id);
+      }
+      saveStoreNow();
+      res.json({ ok: true });
+    }),
+  );
 
   // SIMULATOR (dry-run using the exact live engine)
   app.post('/api/simulate', (req, res) => {
@@ -773,16 +972,22 @@ async function createApp(): Promise<express.Express> {
     res.send('\uFEFF' + lines.join('\n'));
   });
 
-  app.delete('/api/stats', (_req, res) => {
-    const db = getDb();
-    db.stats = [];
-    for (const o of db.outs) {
-      o.hits = 0;
-      o.unics = 0;
-    }
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/stats',
+    asyncHandler(async (_req, res) => {
+      const db = getDb();
+      if (isPostgresEnabled()) {
+        await pgClearStats();
+      }
+      db.stats = [];
+      for (const o of db.outs) {
+        o.hits = 0;
+        o.unics = 0;
+      }
+      saveStoreNow();
+      res.json({ ok: true });
+    }),
+  );
 
   // COUNTRIES
   app.get('/api/countries', (req, res) => {
@@ -817,12 +1022,18 @@ async function createApp(): Promise<express.Express> {
     res.json({ items });
   });
 
-  app.delete('/api/keywords', (_req, res) => {
-    const db = getDb();
-    db.keywords = {};
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/keywords',
+    asyncHandler(async (_req, res) => {
+      const db = getDb();
+      if (isPostgresEnabled()) {
+        await pgClearKeywords();
+      }
+      db.keywords = {};
+      saveStoreNow();
+      res.json({ ok: true });
+    }),
+  );
 
   app.get('/api/referers', (_req, res) => {
     const db = getDb();
@@ -830,126 +1041,157 @@ async function createApp(): Promise<express.Express> {
     res.json({ items });
   });
 
-  app.delete('/api/referers', (_req, res) => {
-    const db = getDb();
-    db.referers = {};
-    saveStoreNow();
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/referers',
+    asyncHandler(async (_req, res) => {
+      const db = getDb();
+      if (isPostgresEnabled()) {
+        await pgClearReferers();
+      }
+      db.referers = {};
+      saveStoreNow();
+      res.json({ ok: true });
+    }),
+  );
 
   // UPTIME BOT (revived uptimebot.php with SSRF protection)
   app.get('/api/uptime', (_req, res) => {
     res.json({ lastRun: getDb().lastUptimeRun });
   });
 
-  app.post('/api/uptime/run', async (req, res) => {
-    const db = getDb();
-    const autoToggle = Boolean(req.body?.autoToggle);
-    const candidates = db.outs.filter((o) => o.active || o.upbotDisabled);
-    const results: UptimeCheckResult[] = [];
-    const reqHost = (req.headers.host || '').split(':')[0].toLowerCase();
+  app.post(
+    '/api/uptime/run',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const autoToggle = Boolean(req.body?.autoToggle);
+      const candidates = db.outs.filter((o) => o.active || o.upbotDisabled);
+      const results: UptimeCheckResult[] = [];
+      const reqHost = (req.headers.host || '').split(':')[0].toLowerCase();
 
-    let okCount = 0;
-    let downCount = 0;
-    let recoveredCount = 0;
-    let skippedCount = 0;
+      let okCount = 0;
+      let downCount = 0;
+      let recoveredCount = 0;
+      let skippedCount = 0;
 
-    for (const out of candidates) {
-      const checkedAt = new Date().toISOString();
-      if (out.url.includes('{{')) {
-        skippedCount++;
-        results.push({
-          outId: out.id,
-          schemaId: out.schemaId,
-          url: out.url,
-          outcome: 'skipped',
-          statusCode: null,
-          latencyMs: null,
-          message: 'Содержит макроподстановку {{...}}',
-          checkedAt,
-        });
-        continue;
-      }
+      for (const out of candidates) {
+        const checkedAt = new Date().toISOString();
+        if (out.url.includes('{{')) {
+          skippedCount++;
+          results.push({
+            outId: out.id,
+            schemaId: out.schemaId,
+            url: out.url,
+            outcome: 'skipped',
+            statusCode: null,
+            latencyMs: null,
+            message: 'Содержит макроподстановку {{...}}',
+            checkedAt,
+          });
+          continue;
+        }
 
-      const check = await validateOutboundUrlForFetch(out.url);
-      if (!check.ok || !check.url) {
-        skippedCount++;
-        results.push({
-          outId: out.id,
-          schemaId: out.schemaId,
-          url: out.url,
-          outcome: 'skipped',
-          statusCode: null,
-          latencyMs: null,
-          message: check.reason || 'Недоступный адрес для проверки',
-          checkedAt,
-        });
-        continue;
-      }
+        const check = await validateOutboundUrlForFetch(out.url);
+        if (!check.ok || !check.url) {
+          skippedCount++;
+          results.push({
+            outId: out.id,
+            schemaId: out.schemaId,
+            url: out.url,
+            outcome: 'skipped',
+            statusCode: null,
+            latencyMs: null,
+            message: check.reason || 'Недоступный адрес для проверки',
+            checkedAt,
+          });
+          continue;
+        }
 
-      if (reqHost && check.url.hostname.toLowerCase() === reqHost) {
-        skippedCount++;
-        results.push({
-          outId: out.id,
-          schemaId: out.schemaId,
-          url: out.url,
-          outcome: 'skipped',
-          statusCode: null,
-          latencyMs: null,
-          message: 'Пропуск ссылки на этот же сервер',
-          checkedAt,
-        });
-        continue;
-      }
+        if (reqHost && check.url.hostname.toLowerCase() === reqHost) {
+          skippedCount++;
+          results.push({
+            outId: out.id,
+            schemaId: out.schemaId,
+            url: out.url,
+            outcome: 'skipped',
+            statusCode: null,
+            latencyMs: null,
+            message: 'Пропуск ссылки на этот же сервер',
+            checkedAt,
+          });
+          continue;
+        }
 
-      const started = Date.now();
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        const resp = await fetch(check.url.toString(), {
-          method: 'HEAD',
-          redirect: 'manual',
-          signal: controller.signal,
-          headers: { 'User-Agent': 'SimpleTDS-UptimeBot/2.0' },
-        });
-        clearTimeout(timer);
-        const latencyMs = Date.now() - started;
-        const healthy = resp.status >= 200 && resp.status < 400;
+        const started = Date.now();
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const resp = await fetch(check.url.toString(), {
+            method: 'HEAD',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: { 'User-Agent': 'SimpleTDS-UptimeBot/2.0' },
+          });
+          clearTimeout(timer);
+          const latencyMs = Date.now() - started;
+          const healthy = resp.status >= 200 && resp.status < 400;
 
-        out.lastCheckStatus = resp.status;
-        out.lastCheckLatencyMs = latencyMs;
-        out.lastCheckAt = checkedAt;
-        out.lastCheckError = healthy ? null : `HTTP ${resp.status}`;
+          out.lastCheckStatus = resp.status;
+          out.lastCheckLatencyMs = latencyMs;
+          out.lastCheckAt = checkedAt;
+          out.lastCheckError = healthy ? null : `HTTP ${resp.status}`;
 
-        if (healthy) {
-          if (out.upbotDisabled && autoToggle) {
-            out.active = true;
-            out.upbotDisabled = false;
-            recoveredCount++;
-            results.push({
-              outId: out.id,
-              schemaId: out.schemaId,
-              url: out.url,
-              outcome: 'recovered',
-              statusCode: resp.status,
-              latencyMs,
-              message: `Восстановлен (HTTP ${resp.status})`,
-              checkedAt,
-            });
+          if (healthy) {
+            if (out.upbotDisabled && autoToggle) {
+              out.active = true;
+              out.upbotDisabled = false;
+              recoveredCount++;
+              results.push({
+                outId: out.id,
+                schemaId: out.schemaId,
+                url: out.url,
+                outcome: 'recovered',
+                statusCode: resp.status,
+                latencyMs,
+                message: `Восстановлен (HTTP ${resp.status})`,
+                checkedAt,
+              });
+            } else {
+              okCount++;
+              results.push({
+                outId: out.id,
+                schemaId: out.schemaId,
+                url: out.url,
+                outcome: 'ok',
+                statusCode: resp.status,
+                latencyMs,
+                message: `Доступен (HTTP ${resp.status})`,
+                checkedAt,
+              });
+            }
           } else {
-            okCount++;
+            downCount++;
+            if (autoToggle && out.active) {
+              out.active = false;
+              out.upbotDisabled = true;
+            }
             results.push({
               outId: out.id,
               schemaId: out.schemaId,
               url: out.url,
-              outcome: 'ok',
+              outcome: 'down',
               statusCode: resp.status,
               latencyMs,
-              message: `Доступен (HTTP ${resp.status})`,
+              message: `Ошибка HTTP ${resp.status}`,
               checkedAt,
             });
           }
-        } else {
+        } catch (err) {
+          const latencyMs = Date.now() - started;
+          const msg = err instanceof Error && err.name === 'AbortError' ? 'Таймаут (5с)' : 'Ошибка соединения';
+          out.lastCheckStatus = null;
+          out.lastCheckLatencyMs = latencyMs;
+          out.lastCheckAt = checkedAt;
+          out.lastCheckError = msg;
           downCount++;
           if (autoToggle && out.active) {
             out.active = false;
@@ -960,50 +1202,32 @@ async function createApp(): Promise<express.Express> {
             schemaId: out.schemaId,
             url: out.url,
             outcome: 'down',
-            statusCode: resp.status,
+            statusCode: null,
             latencyMs,
-            message: `Ошибка HTTP ${resp.status}`,
+            message: msg,
             checkedAt,
           });
         }
-      } catch (err) {
-        const latencyMs = Date.now() - started;
-        const msg = err instanceof Error && err.name === 'AbortError' ? 'Таймаут (5с)' : 'Ошибка соединения';
-        out.lastCheckStatus = null;
-        out.lastCheckLatencyMs = latencyMs;
-        out.lastCheckAt = checkedAt;
-        out.lastCheckError = msg;
-        downCount++;
-        if (autoToggle && out.active) {
-          out.active = false;
-          out.upbotDisabled = true;
-        }
-        results.push({
-          outId: out.id,
-          schemaId: out.schemaId,
-          url: out.url,
-          outcome: 'down',
-          statusCode: null,
-          latencyMs,
-          message: msg,
-          checkedAt,
-        });
       }
-    }
 
-    const summary: UptimeRunSummary = {
-      ranAt: new Date().toISOString(),
-      total: results.length,
-      ok: okCount,
-      down: downCount,
-      recovered: recoveredCount,
-      skipped: skippedCount,
-      results,
-    };
-    db.lastUptimeRun = summary;
-    saveStoreNow();
-    res.json(summary);
-  });
+      const summary: UptimeRunSummary = {
+        ranAt: new Date().toISOString(),
+        total: results.length,
+        ok: okCount,
+        down: downCount,
+        recovered: recoveredCount,
+        skipped: skippedCount,
+        results,
+      };
+      db.lastUptimeRun = summary;
+      if (isPostgresEnabled()) {
+        await pgSaveUptimeResults(candidates, summary);
+      } else {
+        saveStoreNow();
+      }
+      res.json(summary);
+    }),
+  );
 
   // SETTINGS
   app.get('/api/settings', (_req, res) => {
@@ -1018,96 +1242,132 @@ async function createApp(): Promise<express.Express> {
     });
   });
 
-  app.put('/api/settings', (req, res) => {
-    const db = getDb();
-    const s = req.body || {};
-    if (s.reservedUrl !== undefined) {
-      if (!isValidHttpUrl(String(s.reservedUrl))) {
-        res.status(400).json({ error: 'Резервный URL должен начинаться с http:// или https://' });
-        return;
+  app.put(
+    '/api/settings',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const s = req.body || {};
+      if (s.reservedUrl !== undefined) {
+        if (!isValidHttpUrl(String(s.reservedUrl))) {
+          res.status(400).json({ error: 'Резервный URL должен начинаться с http:// или https://' });
+          return;
+        }
+        db.settings.reservedUrl = String(s.reservedUrl).trim();
       }
-      db.settings.reservedUrl = String(s.reservedUrl).trim();
-    }
-    if (s.noCookiesBotUrl !== undefined) {
-      if (!isValidHttpUrl(String(s.noCookiesBotUrl))) {
-        res.status(400).json({ error: 'URL для ботов должен начинаться с http:// или https://' });
-        return;
+      if (s.noCookiesBotUrl !== undefined) {
+        if (!isValidHttpUrl(String(s.noCookiesBotUrl))) {
+          res.status(400).json({ error: 'URL для ботов должен начинаться с http:// или https://' });
+          return;
+        }
+        db.settings.noCookiesBotUrl = String(s.noCookiesBotUrl).trim();
       }
-      db.settings.noCookiesBotUrl = String(s.noCookiesBotUrl).trim();
-    }
-    if (s.reservedSendParam !== undefined) db.settings.reservedSendParam = Boolean(s.reservedSendParam);
-    if (s.noGeoIp === 'allow' || s.noGeoIp === 'block') db.settings.noGeoIp = s.noGeoIp;
-    if (s.userUnicTime !== undefined) {
-      db.settings.userUnicTime = Math.max(60, Math.min(31536000, Math.round(Number(s.userUnicTime) || 86400)));
-    }
-    if (s.noCookiesBot !== undefined) db.settings.noCookiesBot = Boolean(s.noCookiesBot);
-    if (s.botIsStats !== undefined) db.settings.botIsStats = Boolean(s.botIsStats);
-    if (s.timeOffset !== undefined) db.settings.timeOffset = Math.max(-12, Math.min(14, Math.round(Number(s.timeOffset) || 0)));
-    if (s.statsRowsPerPage !== undefined) {
-      db.settings.statsRowsPerPage = Math.max(10, Math.min(200, Math.round(Number(s.statsRowsPerPage) || 50)));
-    }
-    if (Array.isArray(s.ppcKeys)) {
-      db.settings.ppcKeys = s.ppcKeys
-        .map((k: unknown) => String(k).trim())
-        .filter((k: string) => k.length > 0 && k.length <= 120)
-        .slice(0, 500);
-    }
-    saveStoreNow();
-    res.json({ settings: db.settings });
-  });
+      if (s.reservedSendParam !== undefined) db.settings.reservedSendParam = Boolean(s.reservedSendParam);
+      if (s.noGeoIp === 'allow' || s.noGeoIp === 'block') db.settings.noGeoIp = s.noGeoIp;
+      if (s.userUnicTime !== undefined) {
+        db.settings.userUnicTime = Math.max(60, Math.min(31536000, Math.round(Number(s.userUnicTime) || 86400)));
+      }
+      if (s.noCookiesBot !== undefined) db.settings.noCookiesBot = Boolean(s.noCookiesBot);
+      if (s.botIsStats !== undefined) db.settings.botIsStats = Boolean(s.botIsStats);
+      if (s.timeOffset !== undefined) db.settings.timeOffset = Math.max(-12, Math.min(14, Math.round(Number(s.timeOffset) || 0)));
+      if (s.statsRowsPerPage !== undefined) {
+        db.settings.statsRowsPerPage = Math.max(10, Math.min(200, Math.round(Number(s.statsRowsPerPage) || 50)));
+      }
+      if (Array.isArray(s.ppcKeys)) {
+        db.settings.ppcKeys = s.ppcKeys
+          .map((k: unknown) => String(k).trim())
+          .filter((k: string) => k.length > 0 && k.length <= 120)
+          .slice(0, 500);
+      }
+      if (isPostgresEnabled()) {
+        await pgSetMeta('settings', JSON.stringify(db.settings));
+      } else {
+        saveStoreNow();
+      }
+      res.json({ settings: db.settings });
+    }),
+  );
 
   // Demo traffic seeder (explicit user action)
-  app.post('/api/demo/seed', (_req, res) => {
-    const generated = seedDemoTraffic();
-    res.json({ generated });
+  app.post(
+    '/api/demo/seed',
+    asyncHandler(async (_req, res) => {
+      const generated = await seedDemoTrafficAsync();
+      res.json({ generated });
+    }),
+  );
+
+  // Centralized error handler for API/redirect errors (never leaks raw DB details)
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[SimpleTDS] Request error:', err instanceof Error ? err.message : String(err));
+    if (res.headersSent) return;
+    if (req.path.startsWith('/api')) {
+      res.status(500).json({ error: 'Внутренняя ошибка сервера. Проверьте подключение к базе данных.' });
+      return;
+    }
+    res.status(500).send('Internal Server Error');
   });
 
   // Frontend serving (NEVER serve project root!)
   const distDir = path.join(ROOT_DIR, 'dist');
   const isProd = process.env.NODE_ENV === 'production' || (fs.existsSync(distDir) && process.env.VITE_DEV !== 'true');
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        watch: null,
-      },
-      appType: 'spa',
-    });
-    app.get('/@vite/client', async (_req, res, next) => {
-      try {
-        const result = await vite.transformRequest('/@vite/client');
-        if (!result) return next();
-        const patched = result.code.replace(
-          'transport.connect(createHMRHandler(handleMessage));',
-          '/* HMR disabled */',
-        );
-        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.send(patched);
-      } catch (err) {
-        next(err);
-      }
-    });
-    app.use(vite.middlewares);
-  } else if (isProd) {
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (!IS_VERCEL) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          watch: null,
+        },
+        appType: 'spa',
+      });
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const result = await vite.transformRequest('/@vite/client');
+          if (!result) return next();
+          const patched = result.code.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR disabled */',
+          );
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.send(patched);
+        } catch (err) {
+          next(err);
+        }
+      });
+      app.use(vite.middlewares);
+    } else if (isProd) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[SimpleTDS] Server running on http://0.0.0.0:${PORT}`);
-  });
 
   return app;
 }
 
-createApp().catch((err) => {
-  console.error('[SimpleTDS] Fatal startup error:', err);
-  process.exit(1);
-});
+let cachedAppPromise: Promise<express.Express> | null = null;
+
+export function getApp(): Promise<express.Express> {
+  if (!cachedAppPromise) {
+    cachedAppPromise = createApp();
+  }
+  return cachedAppPromise;
+}
+
+if (!IS_VERCEL) {
+  getApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`[SimpleTDS] Server running on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('[SimpleTDS] Fatal startup error:', err);
+      process.exit(1);
+    });
+}

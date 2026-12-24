@@ -5,6 +5,7 @@ import type {
   SimulationResult,
   TdsFilter,
   TdsOut,
+  TdsStatEntry,
 } from '../src/types/tds.ts';
 import { getCountryNameFallback, ipv4ToUint32, lookupGeoIp } from './geoip.ts';
 import {
@@ -13,6 +14,7 @@ import {
   matchWildcard,
   stripSqlXssNoise,
 } from './security.ts';
+import { isPostgresEnabled } from './postgres.ts';
 import { getDb, recordStatEntry, saveStoreNow } from './store.ts';
 
 export interface IncomingTrafficInput {
@@ -33,6 +35,8 @@ export interface RoutingDecision {
   updatedVisitedIds: number[];
   markSchemaVisited: boolean;
   cookieMaxAgeSec: number;
+  incrementUnic: boolean;
+  pendingStat: Omit<TdsStatEntry, 'id'> | null;
 }
 
 const KNOWN_BOT_UA_RE = /(googlebot|yandexbot|bingbot|slurp|duckduckbot|baiduspider|facebookexternalhit|twitterbot|telegrambot|crawler|spider|curl\/|wget\/|python-requests)/i;
@@ -293,29 +297,34 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
   // Handle nocookies bot redirect immediately if configured
   if (!input.dryRun && settings.noCookiesBot && !input.hasGoggleCookie) {
     const finalUrl = isValidHttpUrl(settings.noCookiesBotUrl) ? settings.noCookiesBotUrl : settings.reservedUrl;
-    if (settings.botIsStats) {
-      recordStatEntry({
-        dt: new Date().toISOString(),
-        sid: input.schemaId,
-        oid: 0,
-        country,
-        ip: input.ip,
-        ref: input.referer,
-        refref: refForSe,
-        ua: input.ua,
-        se: 'SE/BOT',
-        keyword: 'no-cookie',
-        outUrl: finalUrl,
-        isUnic: false,
-        isBot: true,
-        redirType: 'location',
-      });
+    const pendingStat: Omit<TdsStatEntry, 'id'> | null = settings.botIsStats
+      ? {
+          dt: new Date().toISOString(),
+          sid: input.schemaId,
+          oid: 0,
+          country,
+          ip: input.ip,
+          ref: input.referer,
+          refref: refForSe,
+          ua: input.ua,
+          se: 'SE/BOT',
+          keyword: 'no-cookie',
+          outUrl: finalUrl,
+          isUnic: false,
+          isBot: true,
+          redirType: 'location',
+        }
+      : null;
+    if (pendingStat && !isPostgresEnabled()) {
+      recordStatEntry(pendingStat);
     }
     return {
       result: { ...baseResult, finalUrl },
       updatedVisitedIds: input.visitedOutIds,
       markSchemaVisited: false,
       cookieMaxAgeSec: settings.userUnicTime,
+      incrementUnic: false,
+      pendingStat,
     };
   }
 
@@ -334,6 +343,8 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
       updatedVisitedIds: input.visitedOutIds,
       markSchemaVisited: false,
       cookieMaxAgeSec: settings.userUnicTime,
+      incrementUnic: false,
+      pendingStat: null,
     };
   }
 
@@ -510,11 +521,13 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
   const redirType: RedirectType = selectedOut ? selectedOut.redirType : 'location';
 
   const markSchemaVisited = !input.schemaVisited;
+  const incrementUnic = markSchemaVisited && !isBot;
+  let pendingStat: Omit<TdsStatEntry, 'id'> | null = null;
 
   if (!input.dryRun) {
     if (selectedOut) {
       selectedOut.hits += 1;
-      if (markSchemaVisited && !isBot) {
+      if (incrementUnic) {
         selectedOut.unics += 1;
       }
       // Auto-disable sale out when limit reached (exact got.php logic)
@@ -524,7 +537,7 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
     }
 
     if (!isBot || settings.botIsStats) {
-      recordStatEntry({
+      pendingStat = {
         dt: new Date().toISOString(),
         sid: schema.id,
         oid: selectedOut ? selectedOut.id : 0,
@@ -536,12 +549,17 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
         se: isBot ? 'SE/BOT' : detectedSe,
         keyword: detectedKeyword,
         outUrl: finalUrl,
-        isUnic: markSchemaVisited && !isBot,
+        isUnic: incrementUnic,
         isBot,
         redirType,
-      });
+      };
+      if (!isPostgresEnabled()) {
+        recordStatEntry(pendingStat);
+      }
     }
-    saveStoreNow();
+    if (!isPostgresEnabled()) {
+      saveStoreNow();
+    }
   }
 
   return {
@@ -565,6 +583,8 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
     updatedVisitedIds,
     markSchemaVisited,
     cookieMaxAgeSec: Math.max(60, Number(settings.userUnicTime) || 86400),
+    incrementUnic,
+    pendingStat,
   };
 }
 
