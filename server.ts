@@ -195,12 +195,20 @@ async function handleLiveRedirect(req: express.Request, res: express.Response, s
   const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
   const sref = queryParams.sref || '';
 
+  const cfHeader = req.headers['cf-ipcountry'];
+  const vercelHeader = req.headers['x-vercel-ip-country'];
+  const headerCountry = {
+    cf: Array.isArray(cfHeader) ? cfHeader[0] : cfHeader,
+    vercel: Array.isArray(vercelHeader) ? vercelHeader[0] : vercelHeader,
+  };
+
   const decision = routeTraffic({
     schemaId,
     ip,
     ua,
     referer,
     sref,
+    headerCountry,
     queryParams,
     visitedOutIds,
     schemaVisited,
@@ -969,12 +977,18 @@ async function createApp(): Promise<express.Express> {
       });
     }
 
+    const headerCountry = {
+      cf: req.body?.cfCountry ? String(req.body.cfCountry).trim() : undefined,
+      vercel: req.body?.vercelCountry ? String(req.body.vercelCountry).trim() : undefined,
+    };
+
     const decision = routeTraffic({
       schemaId,
       ip,
       ua,
       referer,
       sref,
+      headerCountry,
       queryParams,
       visitedOutIds,
       schemaVisited: Boolean(req.body?.schemaVisited),
@@ -1326,6 +1340,9 @@ async function createApp(): Promise<express.Express> {
       }
       if (s.reservedSendParam !== undefined) db.settings.reservedSendParam = Boolean(s.reservedSendParam);
       if (s.noGeoIp === 'allow' || s.noGeoIp === 'block') db.settings.noGeoIp = s.noGeoIp;
+      if (s.geoIpMode === 'auto' || s.geoIpMode === 'cloudflare' || s.geoIpMode === 'vercel' || s.geoIpMode === 'worldip') {
+        db.settings.geoIpMode = s.geoIpMode;
+      }
       if (s.userUnicTime !== undefined) {
         db.settings.userUnicTime = Math.max(60, Math.min(31536000, Math.round(Number(s.userUnicTime) || 86400)));
       }

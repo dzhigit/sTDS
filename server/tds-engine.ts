@@ -7,7 +7,7 @@ import type {
   TdsOut,
   TdsStatEntry,
 } from '../src/types/tds.ts';
-import { getCountryNameFallback, ipv4ToUint32, lookupGeoIp } from './geoip.ts';
+import { getCountryNameFallback, ipv4ToUint32, resolveGeoIp } from './geoip.ts';
 import {
   escapeHtml,
   isValidHttpUrl,
@@ -23,6 +23,7 @@ export interface IncomingTrafficInput {
   ua: string;
   referer: string;
   sref: string;
+  headerCountry?: { cf?: string; vercel?: string };
   queryParams: Record<string, string>;
   visitedOutIds: number[];
   schemaVisited: boolean;
@@ -243,9 +244,10 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
   const db = getDb();
   const settings = db.settings;
   const schema = db.schemas.find((s) => s.id === input.schemaId) || null;
-  const geo = lookupGeoIp(input.ip);
+  const geo = resolveGeoIp(input.ip, input.headerCountry, settings.geoIpMode || 'auto');
   const country = geo.code;
   const countryName = geo.name === 'Unknown' ? getCountryNameFallback(country) : geo.name;
+  const countrySource = geo.source;
 
   // Separate tds-* meta params from regular GET params
   const metaParams: Record<string, string> = {};
@@ -282,6 +284,7 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
     ip: input.ip,
     country,
     countryName,
+    countrySource,
     detectedSe,
     detectedKeyword,
     isBot,
@@ -569,6 +572,7 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
       ip: input.ip,
       country,
       countryName,
+      countrySource,
       detectedSe,
       detectedKeyword,
       isBot,

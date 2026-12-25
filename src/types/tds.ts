@@ -81,10 +81,14 @@ export interface TdsRefererEntry {
   lastSeen: string;
 }
 
+export type GeoIpMode = 'auto' | 'cloudflare' | 'vercel' | 'worldip';
+export type GeoIpSource = 'cloudflare' | 'vercel' | 'worldip' | 'local' | 'none';
+
 export interface TdsSettings {
   reservedUrl: string;
   reservedSendParam: boolean;
   noGeoIp: 'allow' | 'block';
+  geoIpMode?: GeoIpMode;
   userUnicTime: number;
   noCookiesBot: boolean;
   noCookiesBotUrl: string;
@@ -189,6 +193,7 @@ export interface SimulationResult {
   ip: string;
   country: string;
   countryName: string;
+  countrySource?: GeoIpSource;
   detectedSe: string;
   detectedKeyword: string;
   isBot: boolean;

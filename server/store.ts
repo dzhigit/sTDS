@@ -213,6 +213,7 @@ function createInitialDb(rootDir: string): TdsDatabase {
       reservedUrl: 'https://example.com/',
       reservedSendParam: true,
       noGeoIp: 'allow',
+      geoIpMode: 'auto',
       userUnicTime: 86400,
       noCookiesBot: false,
       noCookiesBotUrl: 'https://example.com/',

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { GeoIpMode, GeoIpSource } from '../src/types/tds.ts';
 
 
 interface GeoIndex {
@@ -128,6 +129,49 @@ export function lookupGeoIp(ip: string): { code: string; name: string } {
   return { code: 'XX', name: 'Unknown' };
 }
 
+export function normalizeCountryHeader(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const code = raw.trim().toUpperCase();
+  if (!/^[A-Z0-9]{2}$/.test(code) || code === 'XX') return null;
+  if (!/^[A-Z]{2}$/.test(code) && code !== 'T1') return null;
+  return code;
+}
+
+export function resolveGeoIp(
+  ip: string,
+  headers: { cf?: string; vercel?: string } | undefined,
+  mode: GeoIpMode = 'auto',
+): { code: string; name: string; source: GeoIpSource } {
+  const cfCode = normalizeCountryHeader(headers?.cf);
+  const vercelCode = normalizeCountryHeader(headers?.vercel);
+
+  const fromCf = cfCode ? { code: cfCode, name: getCountryNameFallback(cfCode), source: 'cloudflare' as const } : null;
+  const fromVercel = vercelCode
+    ? { code: vercelCode, name: getCountryNameFallback(vercelCode), source: 'vercel' as const }
+    : null;
+  const fromFile = () => {
+    const res = lookupGeoIp(ip);
+    if (res.code === 'LOCAL') return { ...res, source: 'local' as const };
+    if (res.code === 'XX') return { ...res, source: 'none' as const };
+    return { ...res, source: 'worldip' as const };
+  };
+
+  if (mode === 'cloudflare') {
+    return fromCf || { code: 'XX', name: 'Unknown', source: 'none' };
+  }
+  if (mode === 'vercel') {
+    return fromVercel || { code: 'XX', name: 'Unknown', source: 'none' };
+  }
+  if (mode === 'worldip') {
+    return fromFile();
+  }
+
+  // auto priority: Cloudflare CF-IPCountry -> Vercel x-vercel-ip-country -> legacy worldip.en.txt
+  if (fromCf) return fromCf;
+  if (fromVercel) return fromVercel;
+  return fromFile();
+}
+
 export function getCountryNameFallback(code: string): string {
   const map: Record<string, string> = {
     RU: 'Russia',
@@ -159,6 +203,7 @@ export function getCountryNameFallback(code: string): string {
     MY: 'Malaysia',
     SG: 'Singapore',
     ID: 'Indonesia',
+    T1: 'Tor Network',
     LOCAL: 'Local / Private',
     XX: 'Unknown',
   };

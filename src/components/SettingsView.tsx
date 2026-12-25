@@ -109,6 +109,28 @@ export function SettingsView() {
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
+              Источник определения страны (GeoIP)
+            </label>
+            <select
+              value={settings.geoIpMode || 'auto'}
+              onChange={(e) =>
+                setSettings((s) =>
+                  s
+                    ? { ...s, geoIpMode: e.target.value as 'auto' | 'cloudflare' | 'vercel' | 'worldip' }
+                    : s,
+                )
+              }
+              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
+            >
+              <option value="auto">Авто: CF-IPCountry → Vercel → worldip</option>
+              <option value="cloudflare">Только Cloudflare (CF-IPCountry)</option>
+              <option value="vercel">Только Vercel (x-vercel-ip-country)</option>
+              <option value="worldip">Только база worldip.en.txt</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
               Если страна не определена (nogeoip)
             </label>
             <select

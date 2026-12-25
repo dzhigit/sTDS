@@ -15,6 +15,8 @@ export function SimulatorView() {
   const [schemas, setSchemas] = useState<TdsSchema[]>([]);
   const [schemaId, setSchemaId] = useState<string>('1');
   const [ip, setIp] = useState('95.165.12.44');
+  const [cfCountry, setCfCountry] = useState('');
+  const [vercelCountry, setVercelCountry] = useState('');
   const [referer, setReferer] = useState('https://www.google.com/search?q=simple+tds+test');
   const [ua, setUa] = useState(
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
@@ -48,6 +50,8 @@ export function SimulatorView() {
         body: JSON.stringify({
           schemaId: Number(schemaId),
           ip: ip.trim(),
+          cfCountry: cfCountry.trim(),
+          vercelCountry: vercelCountry.trim(),
           ua: ua.trim(),
           referer: referer.trim(),
           queryString: queryString.trim(),
@@ -109,6 +113,31 @@ export function SimulatorView() {
                 {p.label}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">CF-IPCountry</label>
+            <input
+              type="text"
+              maxLength={2}
+              value={cfCountry}
+              onChange={(e) => setCfCountry(e.target.value.toUpperCase())}
+              placeholder="напр. RU"
+              className="w-full px-3 py-2 font-mono text-xs border border-slate-300 rounded-md uppercase"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">x-vercel-ip-country</label>
+            <input
+              type="text"
+              maxLength={2}
+              value={vercelCountry}
+              onChange={(e) => setVercelCountry(e.target.value.toUpperCase())}
+              placeholder="напр. DE"
+              className="w-full px-3 py-2 font-mono text-xs border border-slate-300 rounded-md uppercase"
+            />
           </div>
         </div>
 
@@ -199,7 +228,22 @@ export function SimulatorView() {
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs pt-2 border-t border-slate-100">
                 <div>
-                  <div className="text-slate-500">Страна (worldip)</div>
+                  <div className="text-slate-500">
+                    Страна{' '}
+                    {result.countrySource
+                      ? `(${
+                          result.countrySource === 'cloudflare'
+                            ? 'CF'
+                            : result.countrySource === 'vercel'
+                              ? 'Vercel'
+                              : result.countrySource === 'worldip'
+                                ? 'worldip'
+                                : result.countrySource === 'local'
+                                  ? 'local'
+                                  : 'нет'
+                        })`
+                      : ''}
+                  </div>
                   <div className="font-mono font-semibold text-slate-900 mt-0.5">
                     {result.country} · {result.countryName}
                   </div>
