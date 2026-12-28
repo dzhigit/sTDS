@@ -11,6 +11,7 @@
     { "source": "/go", "destination": "/api/index" },
     { "source": "/got", "destination": "/api/index" },
     { "source": "/to/(.*)", "destination": "/api/index" },
+    { "source": "/vcheck/(.*)", "destination": "/api/index" },
     { "source": "/((?!assets/).*)", "destination": "/index.html" }
   ]
 }

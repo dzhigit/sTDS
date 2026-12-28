@@ -592,7 +592,12 @@ export function routeTraffic(input: IncomingTrafficInput): RoutingDecision {
   };
 }
 
-export function renderRedirectHtml(type: RedirectType, finalUrl: string, finalRef: string): string {
+export function renderRedirectHtml(
+  type: RedirectType,
+  finalUrl: string,
+  finalRef: string,
+  options?: { vcheckTicket?: string; vcheckDelayMs?: number },
+): string {
   const safeHref = escapeHtml(finalUrl);
   const safeUrlJson = JSON.stringify(finalUrl).replace(/</g, '\\u003c');
   const safeRefJson = JSON.stringify(finalRef || '').replace(/</g, '\\u003c');
@@ -601,7 +606,12 @@ export function renderRedirectHtml(type: RedirectType, finalUrl: string, finalRe
     return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"></head><body><script>try{window.referer=${safeRefJson};}catch(e){}window.location.replace(${safeUrlJson});</script><noscript><p>Переход: <a href="${safeHref}" rel="noreferrer">${safeHref}</a></p></noscript></body></html>`;
   }
   if (type === 'IFRAME') {
-    return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;}</style></head><body><iframe src="${safeHref}" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe><noscript><p>Переход: <a href="${safeHref}" rel="noreferrer">${safeHref}</a></p></noscript></body></html>`;
+    let vcheckScript = '';
+    if (options?.vcheckTicket) {
+      const safeTicketJson = JSON.stringify(options.vcheckTicket).replace(/</g, '\\u003c');
+      vcheckScript = `<script>(function(){var t=${safeTicketJson};fetch('/vcheck/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:t})}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d||!d.confirmTicket)return;var ms=Number(d.delayMs)||10000;setTimeout(function(){fetch('/vcheck/confirm',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmTicket:d.confirmTicket})}).catch(function(){});},ms);}).catch(function(){});})();</script>`;
+    }
+    return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;}</style></head><body><iframe src="${safeHref}" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>${vcheckScript}<noscript><p>Переход: <a href="${safeHref}" rel="noreferrer">${safeHref}</a></p></noscript></body></html>`;
   }
   if (type === 'META') {
     return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=${safeHref}"></head><body><noscript><p>Переход: <a href="${safeHref}" rel="noreferrer">${safeHref}</a></p></noscript></body></html>`;

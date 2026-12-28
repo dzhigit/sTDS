@@ -44,6 +44,11 @@ export function UptimeBotView() {
   const [mode, setMode] = useState<OutApiSyncMode>('replace');
   const [defaultGeo, setDefaultGeo] = useState('ALL');
   const [defaultWeight, setDefaultWeight] = useState(100);
+  const [vcheckEnabled, setVcheckEnabled] = useState(false);
+  const [vcheckKid, setVcheckKid] = useState('');
+  const [vcheckDelayMs, setVcheckDelayMs] = useState(10000);
+  const [vcheckIncludeJsToken, setVcheckIncludeJsToken] = useState(false);
+  const [vcheckDynamicRedirect, setVcheckDynamicRedirect] = useState(false);
   const [syncSaving, setSyncSaving] = useState(false);
   const [syncFetching, setSyncFetching] = useState(false);
   const [applyingUrl, setApplyingUrl] = useState<string | null>(null);
@@ -68,6 +73,11 @@ export function UptimeBotView() {
         setMode(res.config.mode || 'replace');
         setDefaultGeo(res.config.defaultGeo || 'ALL');
         setDefaultWeight(res.config.defaultWeight || 100);
+        setVcheckEnabled(Boolean(res.config.vcheckEnabled));
+        setVcheckKid(res.config.vcheckKid || '');
+        setVcheckDelayMs(res.config.vcheckDelayMs || 10000);
+        setVcheckIncludeJsToken(Boolean(res.config.vcheckIncludeJsToken));
+        setVcheckDynamicRedirect(Boolean(res.config.vcheckDynamicRedirect));
         if (res.config.lastPreview) {
           setRawPreview(res.config.lastPreview);
         }
@@ -101,6 +111,11 @@ export function UptimeBotView() {
       mode,
       defaultGeo: defaultGeo.trim() || 'ALL',
       defaultWeight: Number(defaultWeight) || 100,
+      vcheckEnabled,
+      vcheckKid: vcheckKid.trim(),
+      vcheckDelayMs: Number(vcheckDelayMs) || 10000,
+      vcheckIncludeJsToken,
+      vcheckDynamicRedirect,
       ...extra,
     };
   }
@@ -138,6 +153,11 @@ export function UptimeBotView() {
         body: JSON.stringify(buildSyncPayload({ apply })),
       });
       setSyncConfig(res.config);
+      setVcheckKid(res.config.vcheckKid || '');
+      setVcheckEnabled(Boolean(res.config.vcheckEnabled));
+      setVcheckDelayMs(res.config.vcheckDelayMs || 10000);
+      setVcheckIncludeJsToken(Boolean(res.config.vcheckIncludeJsToken));
+      setVcheckDynamicRedirect(Boolean(res.config.vcheckDynamicRedirect));
       if (res.outs) setOuts(res.outs);
       setExtractedItems(res.items);
       setRawPreview(res.preview || '');
@@ -155,16 +175,22 @@ export function UptimeBotView() {
     }
   }
 
-  async function handleApplySelectedUrl(url: string) {
-    setApplyingUrl(url);
+  async function handleApplySelectedUrl(item: OutApiSyncItem) {
+    setApplyingUrl(item.url);
     setSyncError('');
     setSyncNotice('');
     try {
       const res = await apiRequest<OutApiSyncFetchResult & { outs?: TdsOut[] }>('/api/uptime/api-sync/fetch', {
         method: 'POST',
-        body: JSON.stringify(buildSyncPayload({ selectedUrl: url })),
+        body: JSON.stringify(
+          buildSyncPayload({
+            selectedUrl: item.url,
+            ...(item.kid ? { selectedKid: item.kid } : {}),
+          }),
+        ),
       });
       setSyncConfig(res.config);
+      if (res.config.vcheckKid) setVcheckKid(res.config.vcheckKid);
       if (res.outs) setOuts(res.outs);
       setSyncNotice(res.message);
     } catch (err) {
@@ -294,12 +320,13 @@ export function UptimeBotView() {
                 onChange={(e) => setMode(e.target.value as OutApiSyncMode)}
                 className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               >
+                <option value="vcheck_url">Сформировать vcheck-ссылку партнёрки в аут</option>
                 <option value="replace">Заменить URL выбранного аута</option>
                 <option value="upsert">Добавить новые ауты в схему</option>
               </select>
             </div>
 
-            {mode === 'replace' ? (
+            {mode !== 'upsert' ? (
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-out">
                   Целевой аут
@@ -370,6 +397,95 @@ export function UptimeBotView() {
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Partner vcheck URL & dynamic token configuration */}
+          <div className="border border-slate-200 bg-slate-50/70 rounded-md p-3.5 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-700" htmlFor="api-sync-kid">
+                  ID кампании (kid)
+                </label>
+                <input
+                  id="api-sync-kid"
+                  type="text"
+                  value={vcheckKid}
+                  onChange={(e) => setVcheckKid(e.target.value)}
+                  placeholder="например, 355"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-700" htmlFor="api-sync-delay">
+                  Задержка IFRAME (мс)
+                </label>
+                <input
+                  id="api-sync-delay"
+                  type="number"
+                  min={1000}
+                  max={120000}
+                  step={500}
+                  value={vcheckDelayMs}
+                  onChange={(e) => setVcheckDelayMs(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vcheckIncludeJsToken}
+                  onChange={(e) => setVcheckIncludeJsToken(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div className="text-[11px] text-slate-700">
+                  Запрашивать свежий <span className="font-mono font-semibold">jstoken</span> через{' '}
+                  <span className="font-mono">/api/token</span> и добавлять в ссылку партнёрки
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vcheckDynamicRedirect}
+                  onChange={(e) => setVcheckDynamicRedirect(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div className="text-[11px] text-slate-700">
+                  Подставлять актуальный <span className="font-mono font-semibold">token</span> (и{' '}
+                  <span className="font-mono">jstoken</span>, если включён выше) динамически при каждом переходе на аут{' '}
+                  <span className="font-mono">#{targetOutId}</span>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vcheckEnabled}
+                  onChange={(e) => setVcheckEnabled(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div className="text-[11px] text-slate-700">
+                  Отправлять фоновое подтверждение просмотра через <span className="font-mono">/api/vcheck</span> после задержки (только для редиректа{' '}
+                  <span className="font-mono font-semibold">IFRAME</span>)
+                </div>
+              </label>
+            </div>
+
+            {vcheckEnabled && selectedOut && selectedOut.redirType !== 'IFRAME' && (
+              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                У аута #{selectedOut.id} сейчас тип редиректа{' '}
+                <span className="font-mono font-semibold">{selectedOut.redirType}</span>. Для фонового подтверждения переключите его на{' '}
+                <span className="font-mono font-semibold">IFRAME</span>.
+              </div>
+            )}
+
+            <div className="text-[11px] text-slate-500">
+              Можно вставить как <span className="font-mono">/api/campaign?...</span>, так и готовый{' '}
+              <span className="font-mono">/api/vcheck?...</span> — параметры <span className="font-mono">uid, sid, kid, token</span> подхватятся автоматически.
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -449,17 +565,22 @@ export function UptimeBotView() {
                           {truncateMiddle(item.url, 64)}
                         </td>
                         <td className="px-3 py-2 text-slate-600 max-w-[200px] truncate">
-                          {[item.title, item.geo].filter(Boolean).join(' · ') || item.source.toUpperCase()}
+                          {[item.title, item.geo, item.kid ? `kid:${item.kid}` : undefined].filter(Boolean).join(' · ') ||
+                            item.source.toUpperCase()}
                         </td>
                         <td className="px-4 py-2 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => void handleApplySelectedUrl(item.url)}
-                            disabled={applyingUrl === item.url || !selectedOut}
-                            className="px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded transition-colors cursor-pointer"
-                          >
-                            {applyingUrl === item.url ? '...' : `Подставить → #${targetOutId}`}
-                          </button>
+                          {item.url.includes('=***') ? (
+                            <span className="text-[11px] text-slate-500">Нажмите «Загрузить и обновить»</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleApplySelectedUrl(item)}
+                              disabled={applyingUrl === item.url || !selectedOut}
+                              className="px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded transition-colors cursor-pointer"
+                            >
+                              {applyingUrl === item.url ? '...' : `Подставить → #${targetOutId}`}
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}

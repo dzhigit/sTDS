@@ -18,6 +18,7 @@ const SENSITIVE_PARAM_NAMES = new Set([
   'auth',
   'access_token',
   'refresh_token',
+  'jstoken',
   'sig',
   'signature',
 ]);
@@ -112,9 +113,20 @@ function isLikelyCampaignUrl(url: string, apiNormalized: string): boolean {
   }
 }
 
+function extractKidFromUrl(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    const k = parsed.searchParams.get('kid') || parsed.searchParams.get('campaign_id');
+    if (k && /^[a-zA-Z0-9_-]{1,64}$/.test(k.trim())) return k.trim();
+  } catch {
+    // ignore invalid URL
+  }
+  return undefined;
+}
+
 function extractFromJsonNode(
   node: unknown,
-  addItem: (url: string, source: 'json', meta?: { title?: string; geo?: string }) => void,
+  addItem: (url: string, source: 'json', meta?: { title?: string; geo?: string; kid?: string }) => void,
   depth = 0,
 ): void {
   if (depth > 8 || node === null || node === undefined) return;
@@ -124,7 +136,7 @@ function extractFromJsonNode(
     if (/^https?:\/\//i.test(trimmed)) {
       addItem(trimmed, 'json');
     } else if (trimmed.includes('<a ') || trimmed.includes('http://') || trimmed.includes('https://')) {
-      extractFromHtmlAndText(trimmed, (url, src, meta) => addItem(url, 'json', meta));
+      extractFromHtmlAndText(trimmed, (url, _src, meta) => addItem(url, 'json', meta));
     }
     return;
   }
@@ -141,15 +153,21 @@ function extractFromJsonNode(
     const title = pickStringField(record, ['title', 'name', 'label', 'anchor', 'text', 'description', 'campaign']);
     const geoRaw = pickStringField(record, ['geo', 'country', 'countries', 'target_geo']);
     const geo = geoRaw ? geoRaw.toUpperCase().slice(0, 64) : undefined;
+    const rawKidVal = record.kid ?? record.kampagne_id ?? record.campaign_id ?? record.campaignId;
+    const kid =
+      (typeof rawKidVal === 'string' || typeof rawKidVal === 'number') &&
+      /^[a-zA-Z0-9_-]{1,64}$/.test(String(rawKidVal).trim())
+        ? String(rawKidVal).trim()
+        : undefined;
 
-    // First pass: preferred URL fields on this object so title/geo attach cleanly
+    // First pass: preferred URL fields on this object so title/geo/kid attach cleanly
     for (const [k, v] of Object.entries(record)) {
       if (typeof v === 'string' && PREFERRED_URL_KEYS.has(k.toLowerCase())) {
         const candidate = v.trim();
         if (/^https?:\/\//i.test(candidate)) {
-          addItem(candidate, 'json', { title, geo });
+          addItem(candidate, 'json', { title, geo, kid });
         } else if (candidate.includes('http://') || candidate.includes('https://')) {
-          extractFromHtmlAndText(candidate, (url) => addItem(url, 'json', { title, geo }));
+          extractFromHtmlAndText(candidate, (url) => addItem(url, 'json', { title, geo, kid }));
         }
       }
     }
@@ -199,7 +217,7 @@ export function extractCampaignUrlsFromResponse(
   const addItem = (
     rawUrl: string,
     source: 'json' | 'html' | 'text',
-    meta?: { title?: string; geo?: string },
+    meta?: { title?: string; geo?: string; kid?: string },
   ) => {
     if (items.length >= MAX_EXTRACTED_ITEMS) return;
     const cleaned = cleanCandidateUrl(rawUrl);
@@ -207,11 +225,13 @@ export function extractCampaignUrlsFromResponse(
     const key = normalizeUrlForCompare(cleaned);
     if (seen.has(key)) return;
     seen.add(key);
+    const resolvedKid = meta?.kid || extractKidFromUrl(cleaned);
     items.push({
       url: cleaned,
       source,
       ...(meta?.title ? { title: meta.title } : {}),
       ...(meta?.geo ? { geo: meta.geo } : {}),
+      ...(resolvedKid ? { kid: resolvedKid } : {}),
     });
   };
 
@@ -359,4 +379,152 @@ export async function fetchAndExtractCampaignUrls(
     contentType,
     preview: redactedPreview,
   };
+}
+
+export interface ParsedApiBaseParams {
+  origin: string;
+  token: string;
+  uid: string;
+  sid: string;
+  typ: string;
+  kid?: string;
+}
+
+export function parseApiBaseParams(apiUrl: string): ParsedApiBaseParams | null {
+  try {
+    const parsed = new URL((apiUrl || '').trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const token = parsed.searchParams.get('token') || '';
+    const uid = parsed.searchParams.get('uid') || '';
+    const sid = parsed.searchParams.get('sid') || '';
+    const typ = parsed.searchParams.get('typ') || parsed.searchParams.get('werbeart') || '';
+    const rawKid = (parsed.searchParams.get('kid') || '').trim();
+    const kid = rawKid && /^[a-zA-Z0-9_-]{1,64}$/.test(rawKid) ? rawKid : undefined;
+    if (!token || !uid || !sid) return null;
+    return {
+      origin: parsed.origin,
+      token,
+      uid,
+      sid,
+      typ: typ || 'forcedtextlink',
+      ...(kid ? { kid } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function buildPartnerVcheckUrl(apiUrl: string, kidOverride?: string, jsToken?: string): string | null {
+  const params = parseApiBaseParams(apiUrl);
+  if (!params) return null;
+  const cleanKid = (kidOverride || params.kid || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanKid)) return null;
+
+  const endpoint = new URL('/api/vcheck', params.origin);
+  endpoint.searchParams.set('token', params.token);
+  if (jsToken && jsToken.trim()) {
+    endpoint.searchParams.set('jstoken', jsToken.trim());
+  }
+  endpoint.searchParams.set('uid', params.uid);
+  endpoint.searchParams.set('sid', params.sid);
+  endpoint.searchParams.set('kid', cleanKid);
+  endpoint.searchParams.set('werbeart', params.typ);
+  return endpoint.toString();
+}
+
+export async function requestVcheckToken(
+  apiUrl: string,
+  kid: string,
+  clientUa?: string,
+): Promise<{ ok: true; jsToken: string } | { ok: false; error: string }> {
+  const params = parseApiBaseParams(apiUrl);
+  if (!params) return { ok: false, error: 'Недостаточно параметров в URL API' };
+  const cleanKid = (kid || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanKid)) {
+    return { ok: false, error: 'Некорректный kid' };
+  }
+
+  const endpoint = new URL('/api/token', params.origin);
+  endpoint.searchParams.set('token', params.token);
+  endpoint.searchParams.set('uid', params.uid);
+  endpoint.searchParams.set('sid', params.sid);
+  endpoint.searchParams.set('kid', cleanKid);
+  endpoint.searchParams.set('typ', params.typ);
+
+  const check = await validateOutboundUrlForFetch(endpoint.toString());
+  if (!check.ok || !check.url) {
+    return { ok: false, error: check.reason || 'Недопустимый адрес API' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(check.url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': (clientUa || 'SimpleTDS-UptimeBot/2.0').replace(/[\r\n]+/g, ' ').slice(0, 512),
+        Accept: 'application/json',
+      },
+    });
+    if (resp.status < 200 || resp.status >= 300) {
+      return { ok: false, error: `HTTP ${resp.status}` };
+    }
+    const text = await readResponseWithCap(resp, 64 * 1024);
+    const data = JSON.parse(text) as { token?: unknown };
+    if (typeof data?.token !== 'string' || !data.token.trim()) {
+      return { ok: false, error: 'API не вернул jstoken' };
+    }
+    return { ok: true, jsToken: data.token.trim().slice(0, 512) };
+  } catch (err) {
+    return { ok: false, error: redactSensitiveUrl(err instanceof Error ? err.message : 'Ошибка запроса токена') };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function sendVcheckConfirm(
+  apiUrl: string,
+  jsToken: string,
+  kid: string,
+  clientUa?: string,
+): Promise<{ ok: boolean; status?: number; error?: string }> {
+  const params = parseApiBaseParams(apiUrl);
+  if (!params) return { ok: false, error: 'Недостаточно параметров в URL API' };
+  const cleanKid = (kid || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanKid) || !jsToken.trim()) {
+    return { ok: false, error: 'Некорректные параметры подтверждения' };
+  }
+
+  const endpoint = new URL('/api/vcheck', params.origin);
+  endpoint.searchParams.set('token', params.token);
+  endpoint.searchParams.set('jstoken', jsToken.trim());
+  endpoint.searchParams.set('uid', params.uid);
+  endpoint.searchParams.set('sid', params.sid);
+  endpoint.searchParams.set('kid', cleanKid);
+  endpoint.searchParams.set('werbeart', params.typ);
+
+  const check = await validateOutboundUrlForFetch(endpoint.toString());
+  if (!check.ok || !check.url) {
+    return { ok: false, error: check.reason || 'Недопустимый адрес API' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(check.url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': (clientUa || 'SimpleTDS-UptimeBot/2.0').replace(/[\r\n]+/g, ' ').slice(0, 512),
+      },
+    });
+    return { ok: resp.status >= 200 && resp.status < 300, status: resp.status };
+  } catch (err) {
+    return { ok: false, error: redactSensitiveUrl(err instanceof Error ? err.message : 'Ошибка vcheck') };
+  } finally {
+    clearTimeout(timer);
+  }
 }

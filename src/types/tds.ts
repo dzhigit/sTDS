@@ -119,12 +119,13 @@ export interface UptimeRunSummary {
   results: UptimeCheckResult[];
 }
 
-export type OutApiSyncMode = 'replace' | 'upsert';
+export type OutApiSyncMode = 'replace' | 'upsert' | 'vcheck_url';
 
 export interface OutApiSyncItem {
   url: string;
   title?: string;
   geo?: string;
+  kid?: string;
   source: 'json' | 'html' | 'text';
 }
 
@@ -135,6 +136,11 @@ export interface OutApiSyncConfig {
   defaultGeo: string;
   defaultWeight: number;
   mode: OutApiSyncMode;
+  vcheckEnabled?: boolean;
+  vcheckKid?: string;
+  vcheckDelayMs?: number;
+  vcheckIncludeJsToken?: boolean;
+  vcheckDynamicRedirect?: boolean;
   lastSyncedAt?: string;
   lastStatus?: 'ok' | 'empty' | 'error';
   lastMessage?: string;
@@ -151,6 +157,12 @@ export interface OutApiSyncConfigPublic {
   defaultGeo: string;
   defaultWeight: number;
   mode: OutApiSyncMode;
+  vcheckEnabled: boolean;
+  vcheckKid: string;
+  vcheckDelayMs: number;
+  vcheckIncludeJsToken: boolean;
+  vcheckDynamicRedirect: boolean;
+  vcheckConfigured: boolean;
   lastSyncedAt?: string;
   lastStatus?: 'ok' | 'empty' | 'error';
   lastMessage?: string;

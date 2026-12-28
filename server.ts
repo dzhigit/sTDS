@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import type {
   FilterAction,
   FilterType,
@@ -16,10 +17,18 @@ import type {
   UptimeCheckResult,
   UptimeRunSummary,
 } from './src/types/tds.ts';
-import { fetchAndExtractCampaignUrls, redactSensitiveUrl } from './server/api-sync.ts';
+import {
+  buildPartnerVcheckUrl,
+  fetchAndExtractCampaignUrls,
+  parseApiBaseParams,
+  redactSensitiveUrl,
+  requestVcheckToken,
+  sendVcheckConfirm,
+} from './server/api-sync.ts';
 import { getCountryNameFallback, getGeoIndexStats, loadWorldIpDatabase } from './server/geoip.ts';
 import {
   createSessionToken,
+  createSignedTicket,
   escapeCsvCell,
   getClientIp,
   hashPassword,
@@ -31,6 +40,7 @@ import {
   verifyPasswordHash,
   verifyPlainPasswordTimingSafe,
   verifySessionToken,
+  verifySignedTicket,
 } from './server/security.ts';
 import {
   isPostgresEnabled,
@@ -239,7 +249,33 @@ async function handleLiveRedirect(req: express.Request, res: express.Response, s
   setCookies.push(`goggle=goggle; Max-Age=100; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`);
   res.setHeader('Set-Cookie', setCookies);
 
-  const { finalUrl, finalRef, redirType } = decision.result;
+  let { finalUrl } = decision.result;
+  const { finalRef, redirType } = decision.result;
+
+  const syncCfgForRedirect = getDb().outApiSync;
+  if (
+    syncCfgForRedirect?.vcheckDynamicRedirect &&
+    syncCfgForRedirect.apiUrl &&
+    !decision.result.isBot &&
+    decision.result.selectedOutId === syncCfgForRedirect.targetOutId
+  ) {
+    let dynamicJsToken: string | undefined;
+    if (syncCfgForRedirect.vcheckIncludeJsToken && syncCfgForRedirect.vcheckKid) {
+      const tokenRes = await requestVcheckToken(syncCfgForRedirect.apiUrl, syncCfgForRedirect.vcheckKid, ua);
+      if (tokenRes.ok) {
+        dynamicJsToken = tokenRes.jsToken;
+      }
+    }
+    const builtUrl = buildPartnerVcheckUrl(
+      syncCfgForRedirect.apiUrl,
+      syncCfgForRedirect.vcheckKid,
+      dynamicJsToken,
+    );
+    if (builtUrl && isValidHttpUrl(builtUrl)) {
+      finalUrl = builtUrl;
+    }
+  }
+
   if (!isValidHttpUrl(finalUrl)) {
     res.status(400).send('Invalid redirect target');
     return;
@@ -275,10 +311,32 @@ async function handleLiveRedirect(req: express.Request, res: express.Response, s
   }
 
   if (redirType === 'JavaScript' || redirType === 'IFRAME' || redirType === 'META') {
+    let vcheckOptions: { vcheckTicket?: string; vcheckDelayMs?: number } | undefined;
+    const syncCfg = getDb().outApiSync;
+    if (
+      redirType === 'IFRAME' &&
+      !decision.result.isBot &&
+      syncCfg?.vcheckEnabled &&
+      syncCfg.apiUrl &&
+      syncCfg.vcheckKid &&
+      decision.result.selectedOutId === syncCfg.targetOutId &&
+      parseApiBaseParams(syncCfg.apiUrl)
+    ) {
+      const delayMs = Math.min(120000, Math.max(1000, Number(syncCfg.vcheckDelayMs) || 10000));
+      const vcheckTicket = createSignedTicket({
+        kind: 'vcheck_init',
+        oid: decision.result.selectedOutId,
+        kid: syncCfg.vcheckKid,
+        delayMs,
+        iat: Date.now(),
+        jti: crypto.randomBytes(12).toString('hex'),
+      });
+      vcheckOptions = { vcheckTicket, vcheckDelayMs: delayMs };
+    }
     res
       .status(200)
       .type('text/html; charset=utf-8')
-      .send(renderRedirectHtml(redirType, finalUrl, finalRef));
+      .send(renderRedirectHtml(redirType, finalUrl, finalRef, vcheckOptions));
     return;
   }
 
@@ -383,6 +441,128 @@ async function createApp(): Promise<express.Express> {
     asyncHandler(async (req, res) => {
       const sid = Number(String(req.params.sid).replace(/[^\d]/g, '')) || 0;
       await handleLiveRedirect(req, res, sid);
+    }),
+  );
+
+  // Public server-proxied view-check endpoints (guarded by HMAC-signed tickets from IFRAME /go redirects)
+  const usedVcheckConfirmJtis = new Set<string>();
+
+  app.post(
+    '/vcheck/token',
+    asyncHandler(async (req, res) => {
+      await syncStoreIfPostgres();
+      const ticket = typeof req.body?.ticket === 'string' ? req.body.ticket : '';
+      const payload = verifySignedTicket<{
+        kind?: string;
+        oid?: number;
+        kid?: string;
+        delayMs?: number;
+        iat?: number;
+        jti?: string;
+      }>(ticket);
+
+      if (
+        !payload ||
+        payload.kind !== 'vcheck_init' ||
+        typeof payload.kid !== 'string' ||
+        typeof payload.delayMs !== 'number' ||
+        typeof payload.iat !== 'number' ||
+        typeof payload.jti !== 'string'
+      ) {
+        res.status(400).json({ ok: false });
+        return;
+      }
+
+      const now = Date.now();
+      if (now - payload.iat > payload.delayMs + 120000 || payload.iat > now + 5000) {
+        res.status(410).json({ ok: false });
+        return;
+      }
+
+      const cfg = getDb().outApiSync;
+      if (!cfg?.vcheckEnabled || !cfg.apiUrl) {
+        res.status(403).json({ ok: false });
+        return;
+      }
+
+      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+      const tokenRes = await requestVcheckToken(cfg.apiUrl, payload.kid, ua);
+      if (!tokenRes.ok) {
+        res.status(502).json({ ok: false });
+        return;
+      }
+
+      const delayMs = Math.min(120000, Math.max(1000, Math.round(payload.delayMs)));
+      const confirmTicket = createSignedTicket({
+        kind: 'vcheck_confirm',
+        kid: payload.kid,
+        jsToken: tokenRes.jsToken,
+        delayMs,
+        iat: Date.now(),
+        jti: payload.jti,
+      });
+
+      res.json({ ok: true, confirmTicket, delayMs });
+    }),
+  );
+
+  app.post(
+    '/vcheck/confirm',
+    asyncHandler(async (req, res) => {
+      await syncStoreIfPostgres();
+      const confirmTicket = typeof req.body?.confirmTicket === 'string' ? req.body.confirmTicket : '';
+      const payload = verifySignedTicket<{
+        kind?: string;
+        kid?: string;
+        jsToken?: string;
+        delayMs?: number;
+        iat?: number;
+        jti?: string;
+      }>(confirmTicket);
+
+      if (
+        !payload ||
+        payload.kind !== 'vcheck_confirm' ||
+        typeof payload.kid !== 'string' ||
+        typeof payload.jsToken !== 'string' ||
+        typeof payload.delayMs !== 'number' ||
+        typeof payload.iat !== 'number' ||
+        typeof payload.jti !== 'string'
+      ) {
+        res.status(400).json({ ok: false });
+        return;
+      }
+
+      const now = Date.now();
+      // Enforce actual dwell time (with small 500ms clock jitter tolerance)
+      if (now < payload.iat + payload.delayMs - 500) {
+        res.status(425).json({ ok: false });
+        return;
+      }
+      if (now > payload.iat + payload.delayMs + 120000) {
+        res.status(410).json({ ok: false });
+        return;
+      }
+      if (usedVcheckConfirmJtis.has(payload.jti)) {
+        res.status(409).json({ ok: false });
+        return;
+      }
+
+      const cfg = getDb().outApiSync;
+      if (!cfg?.vcheckEnabled || !cfg.apiUrl) {
+        res.status(403).json({ ok: false });
+        return;
+      }
+
+      usedVcheckConfirmJtis.add(payload.jti);
+      if (usedVcheckConfirmJtis.size > 2000) {
+        const first = usedVcheckConfirmJtis.values().next().value;
+        if (first) usedVcheckConfirmJtis.delete(first);
+      }
+
+      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+      const confirmRes = await sendVcheckConfirm(cfg.apiUrl, payload.jsToken, payload.kid, ua);
+      res.status(confirmRes.ok ? 200 : 502).json({ ok: confirmRes.ok });
     }),
   );
 
@@ -1316,6 +1496,13 @@ async function createApp(): Promise<express.Express> {
     const defaultOutId = outs.some((o) => o.id === 3) ? 3 : outs[0]?.id ?? 0;
     const defaultSchemaId = schemas[0]?.id ?? 1;
     const hasApiUrl = Boolean(cfg?.apiUrl && cfg.apiUrl.trim().length > 0);
+    const vcheckKid = cfg?.vcheckKid || '';
+    const vcheckDelayMs = Number.isFinite(cfg?.vcheckDelayMs)
+      ? Math.min(120000, Math.max(1000, Math.round(cfg!.vcheckDelayMs!)))
+      : 10000;
+    const vcheckConfigured = Boolean(hasApiUrl && parseApiBaseParams(cfg!.apiUrl) && /^[a-zA-Z0-9_-]{1,64}$/.test(vcheckKid));
+    const normalizedMode: OutApiSyncMode =
+      cfg?.mode === 'upsert' || cfg?.mode === 'vcheck_url' ? cfg.mode : 'replace';
     return {
       hasApiUrl,
       apiUrlPreview: hasApiUrl ? redactSensitiveUrl(cfg!.apiUrl) : '',
@@ -1323,11 +1510,17 @@ async function createApp(): Promise<express.Express> {
       targetSchemaId: cfg?.targetSchemaId && cfg.targetSchemaId > 0 ? cfg.targetSchemaId : defaultSchemaId,
       defaultGeo: cfg?.defaultGeo || 'ALL',
       defaultWeight: Number.isFinite(cfg?.defaultWeight) && (cfg?.defaultWeight ?? 0) > 0 ? cfg!.defaultWeight : 100,
-      mode: cfg?.mode === 'upsert' ? 'upsert' : 'replace',
+      mode: normalizedMode,
+      vcheckEnabled: Boolean(cfg?.vcheckEnabled),
+      vcheckKid,
+      vcheckDelayMs,
+      vcheckIncludeJsToken: Boolean(cfg?.vcheckIncludeJsToken),
+      vcheckDynamicRedirect: Boolean(cfg?.vcheckDynamicRedirect),
+      vcheckConfigured,
       lastSyncedAt: cfg?.lastSyncedAt,
       lastStatus: cfg?.lastStatus,
       lastMessage: cfg?.lastMessage,
-      lastFetchedUrl: cfg?.lastFetchedUrl,
+      lastFetchedUrl: cfg?.lastFetchedUrl ? redactSensitiveUrl(cfg.lastFetchedUrl) : undefined,
       lastFetchedCount: cfg?.lastFetchedCount,
       lastPreview: cfg?.lastPreview,
     };
@@ -1351,6 +1544,8 @@ async function createApp(): Promise<express.Express> {
       apiUrl = rawUrlInput;
     }
 
+    const parsedParams = apiUrl ? parseApiBaseParams(apiUrl) : null;
+
     const defaultOutId = outs.some((o) => o.id === 3) ? 3 : outs[0]?.id ?? 0;
     const defaultSchemaId = schemas[0]?.id ?? 1;
 
@@ -1372,10 +1567,10 @@ async function createApp(): Promise<express.Express> {
 
     const modeRaw = body.mode;
     const mode: OutApiSyncMode =
-      modeRaw === 'upsert' || modeRaw === 'replace'
+      modeRaw === 'upsert' || modeRaw === 'replace' || modeRaw === 'vcheck_url'
         ? modeRaw
-        : existing?.mode === 'upsert'
-          ? 'upsert'
+        : existing?.mode === 'upsert' || existing?.mode === 'vcheck_url'
+          ? existing.mode
           : 'replace';
 
     const defaultGeo =
@@ -1389,6 +1584,37 @@ async function createApp(): Promise<express.Express> {
         ? Math.round(weightRaw)
         : existing?.defaultWeight || 100;
 
+    const vcheckEnabled =
+      body.vcheckEnabled !== undefined ? Boolean(body.vcheckEnabled) : Boolean(existing?.vcheckEnabled);
+
+    const vcheckIncludeJsToken =
+      body.vcheckIncludeJsToken !== undefined
+        ? Boolean(body.vcheckIncludeJsToken)
+        : Boolean(existing?.vcheckIncludeJsToken);
+
+    const vcheckDynamicRedirect =
+      body.vcheckDynamicRedirect !== undefined
+        ? Boolean(body.vcheckDynamicRedirect)
+        : Boolean(existing?.vcheckDynamicRedirect);
+
+    let vcheckKid = existing?.vcheckKid || '';
+    if (body.vcheckKid !== undefined) {
+      const candidateKid = String(body.vcheckKid).trim();
+      if (candidateKid && !/^[a-zA-Z0-9_-]{1,64}$/.test(candidateKid)) {
+        return { ok: false, error: 'kid должен содержать только буквы, цифры, _ или - (до 64 символов)' };
+      }
+      vcheckKid = candidateKid;
+    }
+    if (!vcheckKid && parsedParams?.kid) {
+      vcheckKid = parsedParams.kid;
+    }
+
+    const delayRaw = Number(body.vcheckDelayMs);
+    const vcheckDelayMs =
+      Number.isFinite(delayRaw) && delayRaw >= 1000 && delayRaw <= 120000
+        ? Math.round(delayRaw)
+        : existing?.vcheckDelayMs || 10000;
+
     return {
       ok: true,
       config: {
@@ -1398,6 +1624,11 @@ async function createApp(): Promise<express.Express> {
         defaultGeo,
         defaultWeight,
         mode,
+        vcheckEnabled,
+        vcheckKid,
+        vcheckDelayMs,
+        vcheckIncludeJsToken,
+        vcheckDynamicRedirect,
         lastSyncedAt: existing?.lastSyncedAt,
         lastStatus: existing?.lastStatus,
         lastMessage: existing?.lastMessage,
@@ -1460,8 +1691,8 @@ async function createApp(): Promise<express.Express> {
 
       // Direct apply of a single previewed URL into targetOutId
       if (selectedUrl) {
-        if (!isValidHttpUrl(selectedUrl) || selectedUrl.length > 2048) {
-          res.status(400).json({ error: 'Выбранный URL должен начинаться с http:// или https://' });
+        if (!isValidHttpUrl(selectedUrl) || selectedUrl.length > 2048 || selectedUrl.includes('=***')) {
+          res.status(400).json({ error: 'Выбранный URL некорректен или содержит скрытый токен (используйте «Загрузить и обновить»)' });
           return;
         }
         const targetOut = db.outs.find((o) => o.id === config.targetOutId);
@@ -1479,6 +1710,10 @@ async function createApp(): Promise<express.Express> {
           saveStoreNow();
         }
 
+        const selectedKid = typeof body.selectedKid === 'string' ? body.selectedKid.trim() : '';
+        if (selectedKid && /^[a-zA-Z0-9_-]{1,64}$/.test(selectedKid)) {
+          config.vcheckKid = selectedKid;
+        }
         const nowIso = new Date().toISOString();
         const message = `URL подставлен в аут #${targetOut.id}`;
         config.lastSyncedAt = nowIso;
@@ -1509,6 +1744,137 @@ async function createApp(): Promise<express.Express> {
       const apply = Boolean(body.apply);
       const reqHost = (req.headers.host || '').split(':')[0].toLowerCase();
       const nowIso = new Date().toISOString();
+
+      // Special mode: build the payable partner /api/vcheck URL from saved API params + kid (+ optional fresh jstoken)
+      if (config.mode === 'vcheck_url') {
+        const parsedBase = parseApiBaseParams(config.apiUrl);
+        if (!parsedBase) {
+          res.status(400).json({ error: 'В URL API должны быть параметры token, uid и sid' });
+          return;
+        }
+
+        let effectiveKid = config.vcheckKid || parsedBase.kid || '';
+        let previewText = '';
+        let statusCode = 200;
+        let contentType = 'application/json';
+
+        // If user provided a /api/campaign endpoint, softly fetch it to pick up fresh kid if available
+        let apiPathname = '';
+        try {
+          apiPathname = new URL(config.apiUrl).pathname.toLowerCase();
+        } catch {
+          apiPathname = '';
+        }
+        if (apiPathname !== '/api/vcheck') {
+          try {
+            const fetched = await fetchAndExtractCampaignUrls(config.apiUrl, reqHost);
+            previewText = fetched.preview;
+            statusCode = fetched.statusCode;
+            contentType = fetched.contentType;
+            const foundKid = fetched.items.find((it) => Boolean(it.kid))?.kid;
+            if (foundKid) {
+              effectiveKid = foundKid;
+            }
+          } catch (err) {
+            previewText = redactSensitiveUrl(err instanceof Error ? err.message : '');
+          }
+        }
+
+        if (!effectiveKid) {
+          const msg = 'Не удалось определить kid — укажите ID кампании (kid) в поле ниже';
+          config.lastSyncedAt = nowIso;
+          config.lastStatus = 'empty';
+          config.lastMessage = msg;
+          config.lastPreview = previewText;
+          await persistOutApiSyncConfig(config);
+          res.status(400).json({
+            error: msg,
+            preview: previewText,
+            config: toPublicOutApiSync(config, db.outs, db.schemas),
+          });
+          return;
+        }
+
+        let jsToken: string | undefined;
+        if (config.vcheckIncludeJsToken) {
+          const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+          const tRes = await requestVcheckToken(config.apiUrl, effectiveKid, ua);
+          if (!tRes.ok) {
+            const msg = `Не удалось получить свежий jstoken: ${tRes.error}`;
+            config.lastSyncedAt = nowIso;
+            config.lastStatus = 'error';
+            config.lastMessage = msg;
+            await persistOutApiSyncConfig(config);
+            res.status(502).json({
+              error: msg,
+              config: toPublicOutApiSync(config, db.outs, db.schemas),
+            });
+            return;
+          }
+          jsToken = tRes.jsToken;
+        }
+
+        const partnerUrl = buildPartnerVcheckUrl(config.apiUrl, effectiveKid, jsToken);
+        if (!partnerUrl || !isValidHttpUrl(partnerUrl)) {
+          res.status(400).json({ error: 'Не удалось сформировать URL партнёрки' });
+          return;
+        }
+
+        config.vcheckKid = effectiveKid;
+        let appliedCount = 0;
+        let updatedOutId: number | null = null;
+        let message = '';
+
+        if (!apply) {
+          config.lastStatus = 'ok';
+          message = `Сформирована vcheck-ссылка партнёрки (kid=${effectiveKid}${jsToken ? ', свежий jstoken получен' : ''}) — предпросмотр`;
+        } else {
+          const targetOut = db.outs.find((o) => o.id === config.targetOutId);
+          if (!targetOut) {
+            res.status(404).json({ error: `Аут #${config.targetOutId} не найден` });
+            return;
+          }
+          targetOut.url = partnerUrl;
+          targetOut.active = true;
+          targetOut.upbotDisabled = false;
+          if (isPostgresEnabled()) {
+            await pgUpdateOut(targetOut);
+          } else {
+            saveStoreNow();
+          }
+          appliedCount = 1;
+          updatedOutId = targetOut.id;
+          config.lastStatus = 'ok';
+          config.lastFetchedUrl = redactSensitiveUrl(partnerUrl);
+          message = `Аут #${targetOut.id} обновлён ссылкой партнёрки /api/vcheck (kid=${effectiveKid}${jsToken ? ', свежий jstoken' : ''})`;
+        }
+
+        config.lastSyncedAt = nowIso;
+        config.lastMessage = message;
+        config.lastFetchedCount = 1;
+        config.lastPreview = previewText || redactSensitiveUrl(partnerUrl);
+        await persistOutApiSyncConfig(config);
+
+        res.json({
+          items: [
+            {
+              url: redactSensitiveUrl(partnerUrl),
+              title: jsToken ? 'vcheck + jstoken' : 'vcheck',
+              kid: effectiveKid,
+              source: 'json',
+            },
+          ],
+          appliedCount,
+          updatedOutId,
+          message,
+          preview: config.lastPreview,
+          statusCode,
+          contentType,
+          config: toPublicOutApiSync(config, db.outs, db.schemas),
+          outs: db.outs,
+        });
+        return;
+      }
 
       let fetchResult;
       try {
@@ -1558,6 +1924,9 @@ async function createApp(): Promise<express.Express> {
           await pgUpdateOut(targetOut);
         } else {
           saveStoreNow();
+        }
+        if (chosen.kid) {
+          config.vcheckKid = chosen.kid;
         }
         appliedCount = 1;
         updatedOutId = targetOut.id;

@@ -84,6 +84,35 @@ export function verifySessionToken(token: string | undefined): boolean {
   }
 }
 
+export function createSignedTicket<T extends Record<string, unknown>>(payloadObj: T): string {
+  const secret = getEffectiveSessionSecret();
+  const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifySignedTicket<T extends Record<string, unknown>>(token: string | undefined): T | null {
+  if (!token || typeof token !== 'string' || token.length > 4096) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return null;
+  const secret = getEffectiveSessionSecret();
+  const expectedSig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
 export function isValidHttpUrl(raw: string): boolean {
   if (!raw || typeof raw !== 'string') return false;
   // Allow template macros temporarily by replacing {{...}} with safe placeholder before URL parsing
