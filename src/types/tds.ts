@@ -119,6 +119,57 @@ export interface UptimeRunSummary {
   results: UptimeCheckResult[];
 }
 
+export type OutApiSyncMode = 'replace' | 'upsert';
+
+export interface OutApiSyncItem {
+  url: string;
+  title?: string;
+  geo?: string;
+  source: 'json' | 'html' | 'text';
+}
+
+export interface OutApiSyncConfig {
+  apiUrl: string;
+  targetOutId: number;
+  targetSchemaId: number;
+  defaultGeo: string;
+  defaultWeight: number;
+  mode: OutApiSyncMode;
+  lastSyncedAt?: string;
+  lastStatus?: 'ok' | 'empty' | 'error';
+  lastMessage?: string;
+  lastFetchedUrl?: string;
+  lastFetchedCount?: number;
+  lastPreview?: string;
+}
+
+export interface OutApiSyncConfigPublic {
+  hasApiUrl: boolean;
+  apiUrlPreview: string;
+  targetOutId: number;
+  targetSchemaId: number;
+  defaultGeo: string;
+  defaultWeight: number;
+  mode: OutApiSyncMode;
+  lastSyncedAt?: string;
+  lastStatus?: 'ok' | 'empty' | 'error';
+  lastMessage?: string;
+  lastFetchedUrl?: string;
+  lastFetchedCount?: number;
+  lastPreview?: string;
+}
+
+export interface OutApiSyncFetchResult {
+  items: OutApiSyncItem[];
+  appliedCount: number;
+  updatedOutId: number | null;
+  message: string;
+  preview: string;
+  statusCode: number;
+  contentType: string;
+  config: OutApiSyncConfigPublic;
+}
+
 export interface OverviewResponse {
   kpis: {
     hits: number;

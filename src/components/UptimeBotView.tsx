@@ -1,8 +1,31 @@
-import { Play } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import type { UptimeRunSummary } from '../types/tds';
+import {
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  Play,
+  RefreshCw,
+  Save,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import type {
+  OutApiSyncConfigPublic,
+  OutApiSyncFetchResult,
+  OutApiSyncItem,
+  OutApiSyncMode,
+  TdsOut,
+  TdsSchema,
+  UptimeRunSummary,
+} from '../types/tds';
 import { apiRequest } from '../lib/api';
 import { formatDateTime, truncateMiddle } from '../lib/format';
+
+interface ApiSyncGetResponse {
+  config: OutApiSyncConfigPublic;
+  outs: TdsOut[];
+  schemas: TdsSchema[];
+}
 
 export function UptimeBotView() {
   const [summary, setSummary] = useState<UptimeRunSummary | null>(null);
@@ -10,11 +33,49 @@ export function UptimeBotView() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
 
+  // External API sync state
+  const [syncConfig, setSyncConfig] = useState<OutApiSyncConfigPublic | null>(null);
+  const [outs, setOuts] = useState<TdsOut[]>([]);
+  const [schemas, setSchemas] = useState<TdsSchema[]>([]);
+  const [apiUrlInput, setApiUrlInput] = useState('');
+  const [showApiUrl, setShowApiUrl] = useState(false);
+  const [targetOutId, setTargetOutId] = useState<number>(3);
+  const [targetSchemaId, setTargetSchemaId] = useState<number>(1);
+  const [mode, setMode] = useState<OutApiSyncMode>('replace');
+  const [defaultGeo, setDefaultGeo] = useState('ALL');
+  const [defaultWeight, setDefaultWeight] = useState(100);
+  const [syncSaving, setSyncSaving] = useState(false);
+  const [syncFetching, setSyncFetching] = useState(false);
+  const [applyingUrl, setApplyingUrl] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState('');
+  const [syncNotice, setSyncNotice] = useState('');
+  const [extractedItems, setExtractedItems] = useState<OutApiSyncItem[]>([]);
+  const [rawPreview, setRawPreview] = useState('');
+  const [showRawPreview, setShowRawPreview] = useState(false);
+
   useEffect(() => {
     void apiRequest<{ lastRun: UptimeRunSummary | null }>('/api/uptime')
       .then((res) => setSummary(res.lastRun))
       .catch(() => {});
+
+    void apiRequest<ApiSyncGetResponse>('/api/uptime/api-sync')
+      .then((res) => {
+        setSyncConfig(res.config);
+        setOuts(res.outs);
+        setSchemas(res.schemas);
+        setTargetOutId(res.config.targetOutId || (res.outs.some((o) => o.id === 3) ? 3 : res.outs[0]?.id ?? 0));
+        setTargetSchemaId(res.config.targetSchemaId || res.schemas[0]?.id || 1);
+        setMode(res.config.mode || 'replace');
+        setDefaultGeo(res.config.defaultGeo || 'ALL');
+        setDefaultWeight(res.config.defaultWeight || 100);
+        if (res.config.lastPreview) {
+          setRawPreview(res.config.lastPreview);
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  const selectedOut = useMemo(() => outs.find((o) => o.id === targetOutId) || null, [outs, targetOutId]);
 
   async function handleRun() {
     setRunning(true);
@@ -32,8 +93,92 @@ export function UptimeBotView() {
     }
   }
 
+  function buildSyncPayload(extra?: Record<string, unknown>) {
+    return {
+      ...(apiUrlInput.trim() ? { apiUrl: apiUrlInput.trim() } : {}),
+      targetOutId,
+      targetSchemaId,
+      mode,
+      defaultGeo: defaultGeo.trim() || 'ALL',
+      defaultWeight: Number(defaultWeight) || 100,
+      ...extra,
+    };
+  }
+
+  async function handleSaveSync(clearApiUrl = false) {
+    setSyncSaving(true);
+    setSyncError('');
+    setSyncNotice('');
+    try {
+      const res = await apiRequest<ApiSyncGetResponse>('/api/uptime/api-sync', {
+        method: 'PUT',
+        body: JSON.stringify(buildSyncPayload(clearApiUrl ? { clearApiUrl: true } : undefined)),
+      });
+      setSyncConfig(res.config);
+      setOuts(res.outs);
+      setSchemas(res.schemas);
+      if (apiUrlInput.trim() || clearApiUrl) {
+        setApiUrlInput('');
+      }
+      setSyncNotice(clearApiUrl ? 'Сохранённая ссылка API удалена' : 'Настройки импорта сохранены');
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Не удалось сохранить настройки');
+    } finally {
+      setSyncSaving(false);
+    }
+  }
+
+  async function handleFetchSync(apply: boolean) {
+    setSyncFetching(true);
+    setSyncError('');
+    setSyncNotice('');
+    try {
+      const res = await apiRequest<OutApiSyncFetchResult & { outs?: TdsOut[] }>('/api/uptime/api-sync/fetch', {
+        method: 'POST',
+        body: JSON.stringify(buildSyncPayload({ apply })),
+      });
+      setSyncConfig(res.config);
+      if (res.outs) setOuts(res.outs);
+      setExtractedItems(res.items);
+      setRawPreview(res.preview || '');
+      if (res.items.length === 0 && res.preview) {
+        setShowRawPreview(true);
+      }
+      if (apiUrlInput.trim()) {
+        setApiUrlInput('');
+      }
+      setSyncNotice(res.message);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Ошибка получения данных из API');
+    } finally {
+      setSyncFetching(false);
+    }
+  }
+
+  async function handleApplySelectedUrl(url: string) {
+    setApplyingUrl(url);
+    setSyncError('');
+    setSyncNotice('');
+    try {
+      const res = await apiRequest<OutApiSyncFetchResult & { outs?: TdsOut[] }>('/api/uptime/api-sync/fetch', {
+        method: 'POST',
+        body: JSON.stringify(buildSyncPayload({ selectedUrl: url })),
+      });
+      setSyncConfig(res.config);
+      if (res.outs) setOuts(res.outs);
+      setSyncNotice(res.message);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Не удалось подставить URL');
+    } finally {
+      setApplyingUrl(null);
+    }
+  }
+
+  const canFetch = Boolean(apiUrlInput.trim() || syncConfig?.hasApiUrl);
+
   return (
     <div className="space-y-6">
+      {/* Existing uptimebot.php check card */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1 max-w-2xl">
           <h2 className="text-sm font-semibold text-slate-900">Проверка доступности аутов (uptimebot.php)</h2>
@@ -66,6 +211,284 @@ export function UptimeBotView() {
         <div className="bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3 rounded-md">{error}</div>
       )}
 
+      {/* External API URL import card */}
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="text-sm font-semibold text-slate-900">Импорт URL из внешнего API</h2>
+            <p className="text-xs text-slate-500">
+              Запрашивает JSON, текст или HTML-ссылки по указанному URL API и подставляет найденную ссылку в выбранный аут.
+            </p>
+          </div>
+          {syncConfig?.lastSyncedAt && (
+            <span
+              className={`text-xs font-mono ${
+                syncConfig.lastStatus === 'error'
+                  ? 'text-red-700'
+                  : syncConfig.lastStatus === 'empty'
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+              }`}
+            >
+              {formatDateTime(syncConfig.lastSyncedAt)}
+            </span>
+          )}
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-url">
+              URL API (хранится только на сервере)
+            </label>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <input
+                  id="api-sync-url"
+                  type={showApiUrl ? 'text' : 'password'}
+                  value={apiUrlInput}
+                  onChange={(e) => setApiUrlInput(e.target.value)}
+                  placeholder={
+                    syncConfig?.hasApiUrl
+                      ? 'Оставьте пустым, чтобы использовать сохранённую ссылку, или вставьте новую'
+                      : 'https://example.com/api/campaign?token=...'
+                  }
+                  autoComplete="off"
+                  className="w-full pr-9 pl-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiUrl((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  aria-label={showApiUrl ? 'Скрыть URL' : 'Показать URL'}
+                >
+                  {showApiUrl ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              {syncConfig?.hasApiUrl && (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveSync(true)}
+                  disabled={syncSaving}
+                  title="Удалить сохранённую ссылку API"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs text-slate-600 hover:text-red-700 border border-slate-300 hover:border-red-300 rounded-md transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            {syncConfig?.hasApiUrl && (
+              <div className="text-[11px] text-slate-500 font-mono truncate" title={syncConfig.apiUrlPreview}>
+                Сохранено: {truncateMiddle(syncConfig.apiUrlPreview, 88)}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-mode">
+                Режим обновления
+              </label>
+              <select
+                id="api-sync-mode"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as OutApiSyncMode)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              >
+                <option value="replace">Заменить URL выбранного аута</option>
+                <option value="upsert">Добавить новые ауты в схему</option>
+              </select>
+            </div>
+
+            {mode === 'replace' ? (
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-out">
+                  Целевой аут
+                </label>
+                <select
+                  id="api-sync-out"
+                  value={targetOutId}
+                  onChange={(e) => setTargetOutId(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                >
+                  {outs.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      #{o.id} (S{o.schemaId}) — {truncateMiddle(o.url, 48)}
+                    </option>
+                  ))}
+                </select>
+                {selectedOut && (
+                  <div className="text-[11px] text-slate-500 font-mono truncate" title={selectedOut.url}>
+                    Текущий URL: {truncateMiddle(selectedOut.url, 72)}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-3 sm:col-span-1 space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-schema">
+                    Схема
+                  </label>
+                  <select
+                    id="api-sync-schema"
+                    value={targetSchemaId}
+                    onChange={(e) => setTargetSchemaId(Number(e.target.value))}
+                    className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-md"
+                  >
+                    {schemas.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        S{s.id}: {truncateMiddle(s.name, 20)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="col-span-2 sm:col-span-1 space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-geo">
+                    GEO
+                  </label>
+                  <input
+                    id="api-sync-geo"
+                    type="text"
+                    value={defaultGeo}
+                    onChange={(e) => setDefaultGeo(e.target.value)}
+                    placeholder="ALL"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div className="col-span-1 space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700" htmlFor="api-sync-weight">
+                    Вес
+                  </label>
+                  <input
+                    id="api-sync-weight"
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={defaultWeight}
+                    onChange={(e) => setDefaultWeight(Number(e.target.value))}
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => void handleSaveSync(false)}
+              disabled={syncSaving || syncFetching}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-60 rounded-md transition-colors cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {syncSaving ? 'Сохранение...' : 'Сохранить'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleFetchSync(false)}
+              disabled={!canFetch || syncFetching || syncSaving}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-60 rounded-md transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncFetching ? 'animate-spin' : ''}`} />
+              Получить (предпросмотр)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleFetchSync(true)}
+              disabled={!canFetch || syncFetching || syncSaving}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-md transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Загрузить и обновить
+            </button>
+          </div>
+
+          {syncError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-3.5 py-2.5 rounded-md">
+              {syncError}
+            </div>
+          )}
+
+          {syncNotice && !syncError && (
+            <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs px-3.5 py-2.5 rounded-md flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{syncNotice}</span>
+            </div>
+          )}
+
+          {!syncNotice && !syncError && syncConfig?.lastMessage && (
+            <div className="text-xs text-slate-600">
+              Последний статус: <span className="font-medium text-slate-800">{syncConfig.lastMessage}</span>
+            </div>
+          )}
+
+          {extractedItems.length > 0 && (
+            <div className="border border-slate-200 rounded-md overflow-hidden">
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-800">
+                  Найденные ссылки ({extractedItems.length})
+                </span>
+                <span className="text-slate-500">
+                  Нажмите «Подставить», чтобы записать выбранный URL в аут #{targetOutId}
+                </span>
+              </div>
+              <div className="overflow-x-auto max-h-72">
+                <table className="w-full text-xs">
+                  <thead className="bg-white text-slate-500 border-b border-slate-100">
+                    <tr>
+                      <th className="text-left px-4 py-2">URL</th>
+                      <th className="text-left px-3 py-2">Заголовок / GEO</th>
+                      <th className="text-right px-4 py-2">Действие</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {extractedItems.map((item) => (
+                      <tr key={item.url} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2 font-mono text-slate-800 max-w-md truncate" title={item.url}>
+                          {truncateMiddle(item.url, 64)}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600 max-w-[200px] truncate">
+                          {[item.title, item.geo].filter(Boolean).join(' · ') || item.source.toUpperCase()}
+                        </td>
+                        <td className="px-4 py-2 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => void handleApplySelectedUrl(item.url)}
+                            disabled={applyingUrl === item.url || !selectedOut}
+                            className="px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded transition-colors cursor-pointer"
+                          >
+                            {applyingUrl === item.url ? '...' : `Подставить → #${targetOutId}`}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {rawPreview && (
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setShowRawPreview((v) => !v)}
+                className="text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
+              >
+                {showRawPreview ? 'Скрыть фрагмент ответа API' : 'Показать фрагмент ответа API'}
+              </button>
+              {showRawPreview && (
+                <pre className="bg-slate-950 text-slate-200 text-[11px] font-mono p-3 rounded-md overflow-x-auto whitespace-pre-wrap break-all max-h-48">
+                  {rawPreview}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Existing uptimebot.php run summary */}
       {summary && (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">

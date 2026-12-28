@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  OutApiSyncConfig,
   TdsFilter,
   TdsKeywordEntry,
   TdsOut,
@@ -28,6 +29,7 @@ export interface TdsDatabase {
   referers: Record<string, TdsRefererEntry>;
   settings: TdsSettings;
   lastUptimeRun: UptimeRunSummary | null;
+  outApiSync?: OutApiSyncConfig | null;
 }
 
 const MAX_STATS_ROWS = 5000;
@@ -223,6 +225,7 @@ function createInitialDb(rootDir: string): TdsDatabase {
       ppcKeys: legacyKeys,
     },
     lastUptimeRun: null,
+    outApiSync: null,
   };
 }
 
@@ -291,6 +294,7 @@ export function initStore(rootDir: string): TdsDatabase {
         stats: Array.isArray(parsed.stats) ? parsed.stats : [],
         keywords: parsed.keywords && typeof parsed.keywords === 'object' ? parsed.keywords : {},
         referers: parsed.referers && typeof parsed.referers === 'object' ? parsed.referers : {},
+        outApiSync: parsed.outApiSync && typeof parsed.outApiSync === 'object' ? parsed.outApiSync : null,
       };
       if (sourcePath !== storeFilePath) {
         saveStoreNow();

@@ -3,6 +3,7 @@ import pg from 'pg';
 import type {
   FilterAction,
   FilterType,
+  OutApiSyncConfig,
   RedirectType,
   TdsFilter,
   TdsKeywordEntry,
@@ -389,6 +390,19 @@ export async function pgLoadFullDb(defaultDb: TdsDatabase): Promise<TdsDatabase>
       }
     }
 
+    let outApiSync: OutApiSyncConfig | null = null;
+    const apiSyncRaw = meta.get('out_api_sync');
+    if (apiSyncRaw) {
+      try {
+        const parsed = JSON.parse(apiSyncRaw) as OutApiSyncConfig;
+        if (parsed && typeof parsed === 'object') {
+          outApiSync = parsed;
+        }
+      } catch {
+        outApiSync = null;
+      }
+    }
+
     const schemas: TdsSchema[] = schemasRes.rows.map((r) => ({
       id: Number(r.id),
       name: String(r.name),
@@ -456,6 +470,7 @@ export async function pgLoadFullDb(defaultDb: TdsDatabase): Promise<TdsDatabase>
       referers,
       settings,
       lastUptimeRun,
+      outApiSync,
     };
   } catch (err) {
     throw wrapDbError('pgLoadFullDb', err);

@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 import type {
   FilterAction,
   FilterType,
+  OutApiSyncConfig,
+  OutApiSyncConfigPublic,
+  OutApiSyncMode,
   OverviewResponse,
   RedirectType,
   TdsFilter,
@@ -13,12 +16,14 @@ import type {
   UptimeCheckResult,
   UptimeRunSummary,
 } from './src/types/tds.ts';
+import { fetchAndExtractCampaignUrls, redactSensitiveUrl } from './server/api-sync.ts';
 import { getCountryNameFallback, getGeoIndexStats, loadWorldIpDatabase } from './server/geoip.ts';
 import {
   createSessionToken,
   escapeCsvCell,
   getClientIp,
   hashPassword,
+  isSafePublicUrlSync,
   isValidHttpUrl,
   sanitizeHeaderValue,
   validateOutboundUrlForFetch,
@@ -1303,6 +1308,347 @@ async function createApp(): Promise<express.Express> {
         saveStoreNow();
       }
       res.json(summary);
+    }),
+  );
+
+  // EXTERNAL API URL SYNC -> OUT (inside UpTime Bot)
+  function toPublicOutApiSync(cfg: OutApiSyncConfig | null | undefined, outs: TdsOut[], schemas: { id: number }[]): OutApiSyncConfigPublic {
+    const defaultOutId = outs.some((o) => o.id === 3) ? 3 : outs[0]?.id ?? 0;
+    const defaultSchemaId = schemas[0]?.id ?? 1;
+    const hasApiUrl = Boolean(cfg?.apiUrl && cfg.apiUrl.trim().length > 0);
+    return {
+      hasApiUrl,
+      apiUrlPreview: hasApiUrl ? redactSensitiveUrl(cfg!.apiUrl) : '',
+      targetOutId: cfg?.targetOutId && cfg.targetOutId > 0 ? cfg.targetOutId : defaultOutId,
+      targetSchemaId: cfg?.targetSchemaId && cfg.targetSchemaId > 0 ? cfg.targetSchemaId : defaultSchemaId,
+      defaultGeo: cfg?.defaultGeo || 'ALL',
+      defaultWeight: Number.isFinite(cfg?.defaultWeight) && (cfg?.defaultWeight ?? 0) > 0 ? cfg!.defaultWeight : 100,
+      mode: cfg?.mode === 'upsert' ? 'upsert' : 'replace',
+      lastSyncedAt: cfg?.lastSyncedAt,
+      lastStatus: cfg?.lastStatus,
+      lastMessage: cfg?.lastMessage,
+      lastFetchedUrl: cfg?.lastFetchedUrl,
+      lastFetchedCount: cfg?.lastFetchedCount,
+      lastPreview: cfg?.lastPreview,
+    };
+  }
+
+  function resolveApiSyncDraft(
+    body: Record<string, unknown>,
+    existing: OutApiSyncConfig | null | undefined,
+    outs: TdsOut[],
+    schemas: { id: number }[],
+  ): { ok: true; config: OutApiSyncConfig } | { ok: false; error: string } {
+    const clearApiUrl = Boolean(body.clearApiUrl);
+    const rawUrlInput = typeof body.apiUrl === 'string' ? body.apiUrl.trim() : '';
+
+    let apiUrl = clearApiUrl ? '' : existing?.apiUrl || '';
+    if (rawUrlInput) {
+      const check = isSafePublicUrlSync(rawUrlInput);
+      if (!check.ok) {
+        return { ok: false, error: check.reason || 'Недопустимый URL API' };
+      }
+      apiUrl = rawUrlInput;
+    }
+
+    const defaultOutId = outs.some((o) => o.id === 3) ? 3 : outs[0]?.id ?? 0;
+    const defaultSchemaId = schemas[0]?.id ?? 1;
+
+    const targetOutIdRaw = Number(body.targetOutId);
+    const targetOutId =
+      Number.isInteger(targetOutIdRaw) && targetOutIdRaw > 0
+        ? targetOutIdRaw
+        : existing?.targetOutId && existing.targetOutId > 0
+          ? existing.targetOutId
+          : defaultOutId;
+
+    const targetSchemaIdRaw = Number(body.targetSchemaId);
+    const targetSchemaId =
+      Number.isInteger(targetSchemaIdRaw) && targetSchemaIdRaw > 0
+        ? targetSchemaIdRaw
+        : existing?.targetSchemaId && existing.targetSchemaId > 0
+          ? existing.targetSchemaId
+          : defaultSchemaId;
+
+    const modeRaw = body.mode;
+    const mode: OutApiSyncMode =
+      modeRaw === 'upsert' || modeRaw === 'replace'
+        ? modeRaw
+        : existing?.mode === 'upsert'
+          ? 'upsert'
+          : 'replace';
+
+    const defaultGeo =
+      typeof body.defaultGeo === 'string' && body.defaultGeo.trim()
+        ? body.defaultGeo.trim().toUpperCase().slice(0, 64)
+        : existing?.defaultGeo || 'ALL';
+
+    const weightRaw = Number(body.defaultWeight);
+    const defaultWeight =
+      Number.isFinite(weightRaw) && weightRaw >= 1 && weightRaw <= 10000
+        ? Math.round(weightRaw)
+        : existing?.defaultWeight || 100;
+
+    return {
+      ok: true,
+      config: {
+        apiUrl,
+        targetOutId,
+        targetSchemaId,
+        defaultGeo,
+        defaultWeight,
+        mode,
+        lastSyncedAt: existing?.lastSyncedAt,
+        lastStatus: existing?.lastStatus,
+        lastMessage: existing?.lastMessage,
+        lastFetchedUrl: existing?.lastFetchedUrl,
+        lastFetchedCount: existing?.lastFetchedCount,
+        lastPreview: existing?.lastPreview,
+      },
+    };
+  }
+
+  async function persistOutApiSyncConfig(config: OutApiSyncConfig): Promise<void> {
+    const db = getDb();
+    db.outApiSync = config;
+    if (isPostgresEnabled()) {
+      await pgSetMeta('out_api_sync', JSON.stringify(config));
+    } else {
+      saveStoreNow();
+    }
+  }
+
+  app.get('/api/uptime/api-sync', (_req, res) => {
+    const db = getDb();
+    res.json({
+      config: toPublicOutApiSync(db.outApiSync, db.outs, db.schemas),
+      outs: db.outs,
+      schemas: db.schemas,
+    });
+  });
+
+  app.put(
+    '/api/uptime/api-sync',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const draft = resolveApiSyncDraft((req.body || {}) as Record<string, unknown>, db.outApiSync, db.outs, db.schemas);
+      if (!draft.ok) {
+        res.status(400).json({ error: draft.error });
+        return;
+      }
+      await persistOutApiSyncConfig(draft.config);
+      res.json({
+        config: toPublicOutApiSync(draft.config, db.outs, db.schemas),
+        outs: db.outs,
+        schemas: db.schemas,
+      });
+    }),
+  );
+
+  app.post(
+    '/api/uptime/api-sync/fetch',
+    asyncHandler(async (req, res) => {
+      const db = getDb();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const draft = resolveApiSyncDraft(body, db.outApiSync, db.outs, db.schemas);
+      if (!draft.ok) {
+        res.status(400).json({ error: draft.error });
+        return;
+      }
+      const config = draft.config;
+      const selectedUrl = typeof body.selectedUrl === 'string' ? body.selectedUrl.trim() : '';
+
+      // Direct apply of a single previewed URL into targetOutId
+      if (selectedUrl) {
+        if (!isValidHttpUrl(selectedUrl) || selectedUrl.length > 2048) {
+          res.status(400).json({ error: 'Выбранный URL должен начинаться с http:// или https://' });
+          return;
+        }
+        const targetOut = db.outs.find((o) => o.id === config.targetOutId);
+        if (!targetOut) {
+          res.status(404).json({ error: `Аут #${config.targetOutId} не найден` });
+          return;
+        }
+
+        targetOut.url = selectedUrl;
+        targetOut.active = true;
+        targetOut.upbotDisabled = false;
+        if (isPostgresEnabled()) {
+          await pgUpdateOut(targetOut);
+        } else {
+          saveStoreNow();
+        }
+
+        const nowIso = new Date().toISOString();
+        const message = `URL подставлен в аут #${targetOut.id}`;
+        config.lastSyncedAt = nowIso;
+        config.lastStatus = 'ok';
+        config.lastMessage = message;
+        config.lastFetchedUrl = selectedUrl;
+        await persistOutApiSyncConfig(config);
+
+        res.json({
+          items: [],
+          appliedCount: 1,
+          updatedOutId: targetOut.id,
+          message,
+          preview: config.lastPreview || '',
+          statusCode: 200,
+          contentType: 'application/json',
+          config: toPublicOutApiSync(config, db.outs, db.schemas),
+          outs: db.outs,
+        });
+        return;
+      }
+
+      if (!config.apiUrl) {
+        res.status(400).json({ error: 'Сначала укажите URL внешнего API' });
+        return;
+      }
+
+      const apply = Boolean(body.apply);
+      const reqHost = (req.headers.host || '').split(':')[0].toLowerCase();
+      const nowIso = new Date().toISOString();
+
+      let fetchResult;
+      try {
+        fetchResult = await fetchAndExtractCampaignUrls(config.apiUrl, reqHost);
+      } catch (err) {
+        const msg = redactSensitiveUrl(err instanceof Error ? err.message : 'Ошибка запроса к API');
+        config.lastSyncedAt = nowIso;
+        config.lastStatus = 'error';
+        config.lastMessage = msg;
+        await persistOutApiSyncConfig(config);
+        res.status(502).json({ error: msg, config: toPublicOutApiSync(config, db.outs, db.schemas) });
+        return;
+      }
+
+      let appliedCount = 0;
+      let updatedOutId: number | null = null;
+      let message = '';
+
+      if (fetchResult.items.length === 0) {
+        config.lastStatus = 'empty';
+        message = `Ответ получен (HTTP ${fetchResult.statusCode}), но подходящие ссылки не найдены — проверьте предпросмотр ответа`;
+      } else if (!apply) {
+        config.lastStatus = 'ok';
+        message = `Найдено ссылок: ${fetchResult.items.length} (предпросмотр без изменений)`;
+      } else if (config.mode === 'replace') {
+        const targetOut = db.outs.find((o) => o.id === config.targetOutId);
+        if (!targetOut) {
+          config.lastSyncedAt = nowIso;
+          config.lastStatus = 'error';
+          config.lastMessage = `Аут #${config.targetOutId} не найден`;
+          config.lastPreview = fetchResult.preview;
+          config.lastFetchedCount = fetchResult.items.length;
+          await persistOutApiSyncConfig(config);
+          res.status(404).json({
+            error: config.lastMessage,
+            items: fetchResult.items,
+            preview: fetchResult.preview,
+            config: toPublicOutApiSync(config, db.outs, db.schemas),
+          });
+          return;
+        }
+        const chosen = fetchResult.items[0];
+        targetOut.url = chosen.url;
+        targetOut.active = true;
+        targetOut.upbotDisabled = false;
+        if (isPostgresEnabled()) {
+          await pgUpdateOut(targetOut);
+        } else {
+          saveStoreNow();
+        }
+        appliedCount = 1;
+        updatedOutId = targetOut.id;
+        config.lastStatus = 'ok';
+        config.lastFetchedUrl = chosen.url;
+        message = `Аут #${targetOut.id} обновлён (найдено ссылок: ${fetchResult.items.length})`;
+      } else {
+        const targetSchema = db.schemas.find((s) => s.id === config.targetSchemaId);
+        if (!targetSchema) {
+          config.lastSyncedAt = nowIso;
+          config.lastStatus = 'error';
+          config.lastMessage = `Схема #${config.targetSchemaId} не найдена`;
+          await persistOutApiSyncConfig(config);
+          res.status(404).json({ error: config.lastMessage, config: toPublicOutApiSync(config, db.outs, db.schemas) });
+          return;
+        }
+
+        const existingUrls = new Set(
+          db.outs
+            .filter((o) => o.schemaId === targetSchema.id)
+            .map((o) => o.url.trim().toLowerCase().replace(/\/+$/, '')),
+        );
+
+        let added = 0;
+        let skippedExisting = 0;
+        for (const item of fetchResult.items) {
+          const norm = item.url.trim().toLowerCase().replace(/\/+$/, '');
+          if (existingUrls.has(norm)) {
+            skippedExisting++;
+            continue;
+          }
+          const newOutData: Omit<TdsOut, 'id'> = {
+            schemaId: targetSchema.id,
+            url: item.url,
+            active: true,
+            upbotDisabled: false,
+            geo: item.geo || config.defaultGeo || 'ALL',
+            isParam: true,
+            emptyRef: '',
+            reserved: false,
+            redirType: 'location',
+            exitOut: false,
+            weight: config.defaultWeight || 100,
+            changeRef: false,
+            isSale: false,
+            saleLimit: 0,
+            hits: 0,
+            unics: 0,
+            filterIds: [],
+            note: item.title ? `API: ${item.title.slice(0, 120)}` : 'Добавлено из API',
+          };
+          if (isPostgresEnabled()) {
+            const created = await pgCreateOut(newOutData);
+            db.outs.push(created);
+          } else {
+            const created: TdsOut = { id: db.nextOutId++, ...newOutData };
+            db.outs.push(created);
+          }
+          existingUrls.add(norm);
+          added++;
+        }
+        if (!isPostgresEnabled() && added > 0) {
+          saveStoreNow();
+        }
+        appliedCount = added;
+        config.lastStatus = 'ok';
+        config.lastFetchedUrl = fetchResult.items[0]?.url;
+        message =
+          added > 0
+            ? `Добавлено аутов в схему #${targetSchema.id}: ${added}` +
+              (skippedExisting > 0 ? ` (дубликатов пропущено: ${skippedExisting})` : '')
+            : `Новых ссылок нет (все ${skippedExisting} уже есть в схеме #${targetSchema.id})`;
+      }
+
+      config.lastSyncedAt = nowIso;
+      config.lastMessage = message;
+      config.lastFetchedCount = fetchResult.items.length;
+      config.lastPreview = fetchResult.preview;
+      await persistOutApiSyncConfig(config);
+
+      res.json({
+        items: fetchResult.items,
+        appliedCount,
+        updatedOutId,
+        message,
+        preview: fetchResult.preview,
+        statusCode: fetchResult.statusCode,
+        contentType: fetchResult.contentType,
+        config: toPublicOutApiSync(config, db.outs, db.schemas),
+        outs: db.outs,
+      });
     }),
   );
 
